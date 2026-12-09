@@ -23,9 +23,11 @@ Fedora: `sudo dnf install python3-gobject gtk4 libadwaita gstreamer1-plugins-{go
 
 ## Install (user)
 
-    pip install --user .
-    install -Dm644 data/io.github.cadence.Player.desktop ~/.local/share/applications/io.github.cadence.Player.desktop
-    install -Dm644 data/io.github.cadence.Player.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.cadence.Player.svg
+    ./install.sh              # `cadence` command, application-menu entry and icon
+    ./install.sh --desktop    # the same, plus a shortcut on ~/Desktop
+
+It runs straight from this checkout (nothing is copied but the icon and menu entry), so
+`git pull` updates the installed app. Re-run the script if you move the checkout.
 
 ## Test
 
