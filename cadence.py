@@ -398,6 +398,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.duration = 0.0
         self.folder = None
         self.shut_down = False
+        self.skip_pending = False
         self.volume = 1.0
 
         Gst.init(None)
@@ -437,7 +438,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         open_btn.connect("clicked", lambda *_: self.choose_folder())
         header.pack_start(open_btn)
         self.sidebar_toggle = Gtk.ToggleButton(
-            icon_name="view-list-symbolic", active=True, tooltip_text="Playlist"
+            icon_name="view-list-symbolic", active=True, tooltip_text="Playlist (L)"
         )
         header.pack_end(self.sidebar_toggle)
 
@@ -598,7 +599,9 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         split.connect("notify::collapsed", on_collapsed)
         on_collapsed()
-        self.set_content(tv)
+        self.split = split
+        self.toasts = Adw.ToastOverlay(child=tv)
+        self.set_content(self.toasts)
 
     def add_actions(self):
         def act(name, cb, accels):
@@ -614,6 +617,30 @@ class CadenceWindow(Adw.ApplicationWindow):
         act("find", lambda: self.search.grab_focus(), ["<Primary>f"])
         act("hide", self.hide_window, ["<Primary>w"])
         act("quit", self.quit_app, ["<Primary>q"])
+
+        # Del, Shift+Del and L are handled by a key controller rather than accels.
+        # It runs in the bubble phase, so it only sees keys the focused widget didn't
+        # use: typing "l" or pressing Delete in the filter box edits the text instead
+        # of hiding the playlist or deleting a track.
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+
+    def on_key(self, _ctl, keyval, _code, state):
+        if state & (
+            Gdk.ModifierType.CONTROL_MASK
+            | Gdk.ModifierType.ALT_MASK
+            | Gdk.ModifierType.SUPER_MASK
+        ):
+            return False
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+            self.delete_selected() if shift else self.trash_selected()
+            return True
+        if keyval == Gdk.KEY_l and not shift:
+            self.sidebar_toggle.set_active(not self.sidebar_toggle.get_active())
+            return True
+        return False
 
     def hide_window(self):
         """Ctrl+W: hide the window but keep the app (and playback) running.
@@ -656,6 +683,7 @@ class CadenceWindow(Adw.ApplicationWindow):
     def set_tracks(self, folder, tracks, autoplay):
         self.folder, self.tracks = folder, tracks
         self.index, self.pending, self.history, self.started = None, None, [], False
+        self.skip_pending = False
         self.playing = False
         self.pb.set_state(Gst.State.NULL)
         while (row := self.listbox.get_row_at_index(0)) is not None:
@@ -704,6 +732,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         dur.add_css_class("time")
         row.add_suffix(dur)
         row._stack = stack
+        row._num = num
         row._track = t
         return row
 
@@ -736,6 +765,7 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     def play_index(self, i):
         self.pending = None
+        self.skip_pending = False
         self.pb.set_state(Gst.State.NULL)
         self.pb.set_property("uri", self.tracks[i].uri)
         self.pb.set_state(Gst.State.PLAYING)
@@ -808,6 +838,16 @@ class CadenceWindow(Adw.ApplicationWindow):
             pb.set_property("uri", self.tracks[nxt].uri)
 
     def on_stream_start(self, *_):
+        if self.skip_pending:
+            # The gapless next track was queued and then deleted: skip past it.
+            self.skip_pending = False
+            nxt = self.next_index()
+            if nxt is None:
+                self.stop()
+            else:
+                self.history.append(self.index)
+                self.play_index(nxt)
+            return
         if self.pending is not None:
             self.history.append(self.index)
             self.index, self.pending = self.pending, None
@@ -825,6 +865,117 @@ class CadenceWindow(Adw.ApplicationWindow):
         print("GStreamer error:", err.message, dbg, file=sys.stderr)
         if self.index is not None and self.index + 1 < len(self.tracks):
             self.play_index(self.index + 1)
+
+    # ---------- Removing tracks ----------
+    def selected_track(self):
+        """The highlighted playlist row, falling back to the current track."""
+        row = self.listbox.get_selected_row()
+        if row is not None:
+            return row._track
+        if self.index is not None and self.tracks:
+            return self.tracks[self.index]
+        return None
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=3))
+
+    def trash_selected(self):
+        """Del: move to Trash right away (it can be restored from there)."""
+        t = self.selected_track()
+        if t is None:
+            return
+        try:
+            Gio.File.new_for_path(t.path).trash(None)
+        except GLib.Error as e:
+            self.toast(f"Couldn't move to Trash: {e.message}")
+            return
+        self.drop_track(t)
+        self.toast(f"Moved “{t.title}” to Trash")
+
+    def delete_selected(self):
+        """Shift+Del: delete from disk for good, after asking."""
+        t = self.selected_track()
+        if t is None:
+            return
+        dlg = Adw.AlertDialog(
+            heading="Delete Track Permanently?",
+            body=f"“{t.title}” will be deleted from disk. This can’t be undone.",
+        )
+        dlg.add_response("cancel", "_Cancel")
+        dlg.add_response("delete", "_Delete")
+        dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, response):
+            if response != "delete":
+                return
+            try:
+                os.remove(t.path)
+            except OSError as e:
+                self.toast(f"Couldn't delete: {e.strerror or e}")
+                return
+            self.drop_track(t)
+            self.toast(f"Deleted “{t.title}”")
+
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def drop_track(self, t):
+        """Take a track out of the playlist and keep every index pointing at the right song."""
+        i = next((k for k, x in enumerate(self.tracks) if x is t), None)
+        if (
+            i is None
+        ):  # already gone (e.g. the list was reloaded while the dialog was open)
+            return
+        was_current = i == self.index
+        was_playing = self.started and self.playing
+
+        del self.tracks[i]
+        self.listbox.remove(self.rows.pop(i))
+        for r in self.rows[i:]:
+            r._num.set_label(str(r.get_index() + 1))
+        self.history = [k - 1 if k > i else k for k in self.history if k != i]
+        if self.pending == i:
+            self.pending, self.skip_pending = None, True
+        elif self.pending is not None and self.pending > i:
+            self.pending -= 1
+
+        n = len(self.tracks)
+        self.count_lbl.set_label(f"{n} tracks")
+        if not n:
+            self.stop()
+            self.index, self.art_path = None, None
+            self.set_title("Cadence")
+            self.set_tint(None)
+            self.empty.set_description("No audio files left in that folder.")
+            self.stack.set_visible_child_name("empty")
+            self.mp(
+                "Metadata",
+                "CanGoNext",
+                "CanGoPrevious",
+                "CanPlay",
+                "CanPause",
+                "CanSeek",
+            )
+            return
+
+        if was_current:
+            nxt = i if i < n else 0  # the track that followed it in the list
+            if was_playing:
+                self.play_index(nxt)
+            else:
+                self.stop()
+                self.index = nxt
+                self.show_track(nxt)
+        else:
+            if self.index is not None and self.index > i:
+                self.index -= 1
+            self.listbox.select_row(self.rows[min(i, n - 1)])
+        # Keep focus in the list so Del can be pressed again on the next track.
+        row = self.listbox.get_selected_row()
+        if row is not None:
+            row.grab_focus()
 
     # ---------- Now playing ----------
     def show_track(self, i):
