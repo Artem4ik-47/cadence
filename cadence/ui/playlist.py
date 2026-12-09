@@ -4,14 +4,14 @@ import os
 import queue
 import threading
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from ..artwork import load_thumb
 from ..config import ART_PX
 from .track_row import TrackItem, TrackRow
 
 
-SCROLL_MS = 300  # duration of the follow-the-current-track scroll
+SCROLL_MS = 300  # nominal duration of the follow-the-current-track scroll
 
 
 class Playlist(Gtk.Box):
@@ -24,7 +24,7 @@ class Playlist(Gtk.Box):
         self.items = []  # every TrackItem, in playlist order
         self.current = None  # item marked as now playing
         self.ctx_track = None  # track under the last right-click
-        self.scroll_anim = None  # running smooth-scroll animation, if any
+        self.scroll_tick = None  # id of the running smooth-scroll tick callback
         self.art_gen = 0  # bumped to invalidate queued thumbnail work
         self.art_queue = queue.LifoQueue()  # newest (= visible) rows are served first
         threading.Thread(target=self.art_worker, daemon=True).start()
@@ -184,23 +184,48 @@ class Playlist(Gtk.Box):
         return False
 
     def animate_scroll(self, adj, start, end):
+        """Ease the scroll offset from `start` to `end`, one whole pixel step at a time.
+
+        A plain ease-out ends with many frames that move less than a pixel. Nothing
+        changes on screen, so the compositor gets no new frame and the frame clock
+        falls back to a slow timeout: the scroll seems to freeze, then lurches the
+        last pixel. So positions are whole pixels and every frame advances at least
+        one, which ends the motion at a steady pace instead.
+        """
         self.stop_scroll()
-        if abs(end - start) < 1:
+        start, end = round(start), round(end)
+        if start == end:
             return
-        self.scroll_anim = Adw.TimedAnimation.new(
-            self.scroller,
-            start,
-            end,
-            SCROLL_MS,
-            Adw.CallbackAnimationTarget.new(adj.set_value),
-        )
-        self.scroll_anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
-        self.scroll_anim.play()
+        if not Gtk.Settings.get_default().get_property("gtk-enable-animations"):
+            adj.set_value(end)
+            return
+        sign = 1 if end > start else -1
+        state = {"pos": start, "t0": None}
+
+        def tick(_widget, clock):
+            now = clock.get_frame_time() / 1000  # ms
+            if state["t0"] is None:
+                state["t0"] = now
+            t = min((now - state["t0"]) / SCROLL_MS, 1.0)
+            eased = start + (end - start) * (1 - (1 - t) ** 3)  # ease-out cubic
+            pos = state["pos"]
+            # Follow the curve, but always move forward by at least one pixel.
+            nxt = pos + sign * max(1, (round(eased) - pos) * sign)
+            if (nxt - end) * sign >= 0:  # arrived (never overshoot)
+                nxt = end
+            state["pos"] = nxt
+            adj.set_value(nxt)
+            if nxt == end:
+                self.scroll_tick = None
+                return GLib.SOURCE_REMOVE
+            return GLib.SOURCE_CONTINUE
+
+        self.scroll_tick = self.scroller.add_tick_callback(tick)
 
     def stop_scroll(self):
-        if self.scroll_anim is not None:
-            self.scroll_anim.pause()
-            self.scroll_anim = None
+        if self.scroll_tick is not None:
+            self.scroller.remove_tick_callback(self.scroll_tick)
+            self.scroll_tick = None
 
     def select_near(self, i):
         """Select track `i`, or the last one if the list got shorter."""
