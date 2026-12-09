@@ -27,3 +27,12 @@ def test_scan_folder_filters_and_orders(tmp_path):
     (sub / "c.ogg").write_bytes(b"")
     names = [t.title for t in scan_folder(str(tmp_path))]
     assert names == ["a", "b", "c"]
+
+
+def test_title_from_non_utf8_filename_is_valid_text(tmp_path):
+    import os
+
+    p = os.fsdecode(os.fsencode(str(tmp_path)) + b"/bad\xff.mp3")
+    title = Track(p).title
+    title.encode("utf-8")  # must not raise
+    assert title.startswith("bad")

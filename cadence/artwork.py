@@ -9,7 +9,7 @@ import mutagen
 from gi.repository import Gdk, GdkPixbuf, GLib
 from mutagen.flac import Picture
 
-from .config import CACHE_DIR, COVER_NAMES, COVER_PX, IMAGE_EXT
+from .config import ART_CACHE_DIR, COVER_NAMES, COVER_PX, IMAGE_EXT
 
 
 def ogg_cover(tags):
@@ -160,9 +160,9 @@ def dominant_color(pix):
 
 def save_art(pix, path):
     """Write cover to the cache so the shell can load it via mpris:artUrl."""
-    p = os.path.join(CACHE_DIR, hashlib.md5(path.encode()).hexdigest() + ".png")
+    p = os.path.join(ART_CACHE_DIR, hashlib.md5(path.encode()).hexdigest() + ".png")
     try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
+        os.makedirs(ART_CACHE_DIR, exist_ok=True)
         if not os.path.exists(p):
             w, h = pix.get_width(), pix.get_height()
             if max(w, h) > 600:

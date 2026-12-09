@@ -9,8 +9,9 @@ from pathlib import Path
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 
 from ..artwork import cover_texture, dominant_color, load_cover, save_art
-from ..config import CACHE_DIR
+from ..config import ART_CACHE_DIR
 from ..library import scan_folder
+from ..tagcache import TagCache
 from ..mpris import Mpris
 from ..player import Player
 from ..state import load_state, save_state
@@ -213,7 +214,7 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         def work():
             try:
-                tracks = scan_folder(path)
+                tracks = scan_folder(path, TagCache())
             except Exception as e:  # keep the UI from sticking on "Scanning…"
                 GLib.idle_add(self.scan_failed, gen, str(e))
                 return
@@ -407,7 +408,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.playlist.cancel_art()
         self.save_state()
         self.player.shutdown()
-        shutil.rmtree(CACHE_DIR, ignore_errors=True)
+        shutil.rmtree(ART_CACHE_DIR, ignore_errors=True)
 
     def on_close(self, *_):
         """Window X button: same as Ctrl+W, hide and keep playing (Ctrl+Q quits)."""

@@ -28,3 +28,5 @@ CACHE_DIR = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "cadence"
 )
 CONFIG = os.path.join(CONFIG_DIR, "state.json")
+ART_CACHE_DIR = os.path.join(CACHE_DIR, "art")  # MPRIS cover copies; cleared on quit
+TAG_CACHE = os.path.join(CACHE_DIR, "tags.sqlite")  # parsed tags; survives restarts

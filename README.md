@@ -39,7 +39,8 @@ It runs straight from this checkout (nothing is copied but the icon and menu ent
       __main__.py      entry point (`python -m cadence`, or the `cadence` script)
       app.py           CadenceApp: single instance, FOLDER/FILE arguments, clean shutdown
       config.py        constants and config/cache paths
-      library.py       Track model, tag reading, folder scan (no GTK)
+      library.py       Track model, tag reading, folder scan using the tag cache (no GTK)
+      tagcache.py      SQLite cache of parsed tags, validated by file size + mtime (no GTK)
       queue.py         PlayQueue: current/pending track, history, shuffle, repeat (no GTK, thread-safe)
       player.py        Player: GStreamer playbin3 wrapper; owns the queue, emits signals
       mpris.py         MPRIS2 D-Bus interface, driven by Player
@@ -54,8 +55,11 @@ It runs straight from this checkout (nothing is copied but the icon and menu ent
         util.py        small helpers
         style.css      application CSS
     data/              .desktop entry and icon
-    tests/             pytest: library, queue and state (all run without a display)
+    tests/             pytest: library, tag cache, queue and state (all run without a display)
 
 Data flow: the UI calls `Player`; `Player` changes `PlayQueue` and emits signals
 (`track-changed`, `state-changed`, `modes-changed`, `seeked`, `error`); the window,
 `NowPlaying` and `Mpris` observe those signals rather than reaching into each other.
+
+Cache locations: `~/.cache/cadence/tags.sqlite` (parsed tags; safe to delete, rebuilt on the
+next scan) and `~/.cache/cadence/art/` (cover copies for MPRIS, cleared on quit).
