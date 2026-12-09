@@ -1,13 +1,14 @@
-"""The playlist sidebar: folder heading, filter box and track list."""
+"""The playlist sidebar: folder heading, filter box and a virtualized track list."""
 
 import os
+import queue
 import threading
 
-from gi.repository import Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from ..artwork import load_thumb
 from ..config import ART_PX
-from .track_row import TrackRow
+from .track_row import TrackItem, TrackRow
 
 
 class Playlist(Gtk.Box):
@@ -17,9 +18,12 @@ class Playlist(Gtk.Box):
 
     def __init__(self):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self.rows = []
-        self.art_gen = 0  # bumped to cancel a running thumbnail loader
+        self.items = []  # every TrackItem, in playlist order
+        self.current = None  # item marked as now playing
         self.ctx_track = None  # track under the last right-click
+        self.art_gen = 0  # bumped to invalidate queued thumbnail work
+        self.art_queue = queue.LifoQueue()  # newest (= visible) rows are served first
+        threading.Thread(target=self.art_worker, daemon=True).start()
 
         self.folder_lbl = Gtk.Label(
             xalign=0,
@@ -39,9 +43,7 @@ class Playlist(Gtk.Box):
             margin_end=10,
             margin_bottom=8,
         )
-        self.search.connect(
-            "search-changed", lambda *_: self.listbox.invalidate_filter()
-        )
+        self.search.connect("search-changed", lambda *_: self.refilter())
         self.search.connect("stop-search", lambda *_: self.close_search())
         # Hidden until Ctrl+F; Esc hides it again.
         self.search_rev = Gtk.Revealer(
@@ -49,14 +51,26 @@ class Playlist(Gtk.Box):
             reveal_child=False,
             transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
         )
-        self.listbox = Gtk.ListBox()
-        self.listbox.add_css_class("navigation-sidebar")
-        self.listbox.set_filter_func(self.filter_row)
-        self.listbox.connect(
-            "row-activated", lambda _lb, row: self.emit("activated", row.get_index())
-        )
 
-        # Right-click menu (actions live on the window)
+        # store -> filter -> selection -> list view
+        self.store = Gio.ListStore(item_type=TrackItem)
+        self.filter = Gtk.CustomFilter.new(self.match)
+        self.filtered = Gtk.FilterListModel(model=self.store, filter=self.filter)
+        self.selection = Gtk.SingleSelection(
+            model=self.filtered, autoselect=False, can_unselect=True
+        )
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self.on_setup)
+        factory.connect("bind", self.on_bind)
+        factory.connect("unbind", lambda _f, li: li.get_child().unbind())
+        self.listview = Gtk.ListView(
+            model=self.selection, factory=factory, single_click_activate=True
+        )
+        self.listview.add_css_class("navigation-sidebar")
+        self.listview.connect("activate", self.on_activate)
+
+        # Right-click menu (actions live on the window). One popover, re-parented
+        # to whichever row was clicked.
         menu = Gio.Menu()
         sec = Gio.Menu()
         sec.append("Move to Trash", "win.ctx-trash")
@@ -65,86 +79,113 @@ class Playlist(Gtk.Box):
         sec.append("Delete Permanently…", "win.ctx-delete")
         menu.append_section(None, sec)
         self.ctx_popover = Gtk.PopoverMenu.new_from_model(menu)
-        self.ctx_popover.set_parent(self.listbox)
         self.ctx_popover.set_has_arrow(False)
         self.ctx_popover.set_halign(Gtk.Align.START)
-        self.listbox.connect("destroy", lambda *_: self.ctx_popover.unparent())
-        click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
-        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        click.connect("pressed", self.on_right_click)
-        self.listbox.add_controller(click)
+        self.ctx_popover.connect("closed", lambda p: p.unparent())
+
         self.scroller = Gtk.ScrolledWindow(
-            vexpand=True, child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER
+            vexpand=True, child=self.listview, hscrollbar_policy=Gtk.PolicyType.NEVER
         )
         for w in (self.folder_lbl, self.count_lbl, self.search_rev, self.scroller):
             self.append(w)
 
+    # ----- factory -----
+    def on_setup(self, _f, list_item):
+        row = TrackRow()
+        row.on_context = self.on_context
+        list_item.set_child(row)
+
+    def on_bind(self, _f, list_item):
+        item = list_item.get_item()
+        list_item.get_child().bind(item)
+        self.request_art(item)
+
+    def on_activate(self, _lv, position):
+        item = self.filtered.get_item(position)
+        if item is not None:
+            self.emit("activated", item.number - 1)
+
     # ----- contents -----
     def set_tracks(self, folder, tracks):
-        """Replace the list with `tracks` and start loading thumbnails."""
+        """Replace the list with `tracks`."""
         self.cancel_art()
-        while (row := self.listbox.get_row_at_index(0)) is not None:
-            self.listbox.remove(row)
-        self.rows = []
-        for i, t in enumerate(tracks):
-            row = TrackRow(i + 1, t)
-            self.rows.append(row)
-            self.listbox.append(row)
+        self.current = None
+        self.items = [TrackItem(t, i + 1) for i, t in enumerate(tracks)]
+        self.store.splice(0, self.store.get_n_items(), self.items)
         if tracks:
             self.folder_lbl.set_label(os.path.basename(folder.rstrip("/")) or folder)
             self.count_lbl.set_label(f"{len(tracks)} tracks")
-            self.load_art(list(zip(self.rows, [t.path for t in tracks])))
 
     def remove_row(self, i):
-        self.listbox.remove(self.rows.pop(i))
-        for r in self.rows[i:]:
-            r.set_number(r.get_index() + 1)
-        self.count_lbl.set_label(f"{len(self.rows)} tracks")
+        item = self.items.pop(i)
+        if self.current is item:
+            self.current = None
+        # Remove by the item's real store index; the filter doesn't matter here.
+        self.store.remove(i)
+        for k in range(i, len(self.items)):
+            self.items[k].number = k + 1
+        self.count_lbl.set_label(f"{len(self.items)} tracks")
 
     # ----- selection -----
+    def position(self, item):
+        """Index of `item` in the filtered model, or None if it's filtered out."""
+        if not self.search.get_text().strip():
+            return item.number - 1
+        for p in range(self.filtered.get_n_items()):
+            if self.filtered.get_item(p) is item:
+                return p
+        return None
+
     def show_current(self, i):
-        """Mark row `i` as now playing, select it and scroll it into view."""
-        for j, r in enumerate(self.rows):
-            r.set_playing(j == i)
-        row = self.rows[i]
-        self.listbox.select_row(row)
-        GLib.idle_add(self.scroll_to, row)
+        """Mark track `i` as now playing, select it and scroll it into view."""
+        if self.current is not None:
+            self.current.playing = False
+        self.current = self.items[i]
+        self.current.playing = True
+        self.select_item(self.current, scroll=True)
+
+    def select_item(self, item, scroll=False):
+        pos = self.position(item)
+        if pos is None:
+            return
+        self.selection.set_selected(pos)
+        if scroll:
+            GLib.idle_add(self.scroll_to, pos)
+
+    def scroll_to(self, pos):
+        if pos < self.filtered.get_n_items():
+            self.listview.scroll_to(pos, Gtk.ListScrollFlags.NONE, None)
+        return False
 
     def select_near(self, i):
-        """Select row `i`, or the last row if the list got shorter."""
-        if self.rows:
-            self.listbox.select_row(self.rows[min(i, len(self.rows) - 1)])
+        """Select track `i`, or the last one if the list got shorter."""
+        if self.items:
+            self.select_item(self.items[min(i, len(self.items) - 1)])
 
     def reselect(self, i):
         """The highlighted row always means "now playing"; drop any other selection."""
-        if i is not None and 0 <= i < len(self.rows):
-            self.listbox.select_row(self.rows[i])
+        if i is not None and 0 <= i < len(self.items):
+            self.select_item(self.items[i])
         else:
-            self.listbox.unselect_all()
+            self.selection.unselect_all()
 
     def selected_track(self):
-        row = self.listbox.get_selected_row()
-        return row.track if row is not None else None
+        item = self.selection.get_selected_item()
+        return item.track if item is not None else None
 
     def focus_selected(self):
-        row = self.listbox.get_selected_row()
-        if row is not None:
-            row.grab_focus()
-
-    def scroll_to(self, row):
-        ok, pt = row.compute_point(self.listbox, Graphene.Point.zero())
-        if ok:
-            adj = self.scroller.get_vadjustment()
-            adj.set_value(pt.y - (adj.get_page_size() - row.get_height()) / 2)
-        return False
+        self.listview.grab_focus()
 
     # ----- filter -----
-    def filter_row(self, row):
+    def match(self, item):
         q = self.search.get_text().lower().strip()
         if not q:
             return True
-        t = row.track
+        t = item.track
         return q in f"{t.title} {t.artist} {t.album}".lower()
+
+    def refilter(self):
+        self.filter.changed(Gtk.FilterChange.DIFFERENT)
 
     def open_search(self):
         self.search_rev.set_reveal_child(True)
@@ -157,46 +198,49 @@ class Playlist(Gtk.Box):
         """Hide the filter box, clear its filter and drop keyboard focus."""
         self.search_rev.set_reveal_child(False)
         self.search.set_text("")
-        self.listbox.invalidate_filter()
+        self.refilter()
+        if self.current is not None:  # the filter may have dropped the selection
+            self.select_item(self.current, scroll=True)
         root = self.get_root()
         if root is not None:
             root.set_focus(None)
 
     # ----- context menu -----
-    def on_right_click(self, gesture, _n, x, y):
-        row = self.listbox.get_row_at_y(int(y))
-        if row is None:
-            return
-        self.ctx_track = row.track
+    def on_context(self, row, x, y):
+        self.ctx_track = row.item.track
+        if self.ctx_popover.get_parent() is not None:
+            self.ctx_popover.unparent()
+        self.ctx_popover.set_parent(row)
         rect = Gdk.Rectangle()
         rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
         self.ctx_popover.set_pointing_to(rect)
         self.ctx_popover.popup()
-        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
 
-    # ----- thumbnails -----
+    # ----- thumbnails (loaded lazily, as rows are bound) -----
     def cancel_art(self):
         self.art_gen += 1
 
-    def load_art(self, items):
-        """Load a thumbnail for every row in the background."""
-        gen = self.art_gen
+    def request_art(self, item):
+        if item.art is None and not item.art_requested:
+            item.art_requested = True
+            self.art_queue.put((self.art_gen, item))
 
-        def work():
-            cache = {}
-            for row, path in items:
-                if gen != self.art_gen:
-                    return
-                try:
-                    pix = load_thumb(path, ART_PX, cache)
-                except Exception:
-                    pix = None
-                if pix:
-                    GLib.idle_add(self.set_row_art, row, pix, gen)
+    def art_worker(self):
+        cache, cache_gen = {}, 0
+        while True:
+            gen, item = self.art_queue.get()
+            if gen != self.art_gen:
+                continue
+            if gen != cache_gen:
+                cache, cache_gen = {}, gen
+            try:
+                pix = load_thumb(item.track.path, ART_PX, cache)
+            except Exception:
+                pix = None
+            if pix:
+                GLib.idle_add(self.set_art, item, pix, gen)
 
-        threading.Thread(target=work, daemon=True).start()
-
-    def set_row_art(self, row, pix, gen):
+    def set_art(self, item, pix, gen):
         if gen == self.art_gen:
-            row.set_art(pix)
+            item.art = Gdk.Texture.new_for_pixbuf(pix)
         return False
