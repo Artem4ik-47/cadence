@@ -28,7 +28,7 @@ def confirm_delete(parent, track, on_confirm):
     dlg.add_response("cancel", "_Cancel")
     dlg.add_response("delete", "_Delete")
     dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
-    dlg.set_default_response("cancel")
+    dlg.set_default_response("delete")  # Enter confirms; Esc still cancels
     dlg.set_close_response("cancel")
     dlg.connect("response", lambda _d, r: on_confirm() if r == "delete" else None)
     dlg.present(parent)
