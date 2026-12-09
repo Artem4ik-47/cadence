@@ -15,7 +15,7 @@ def test_sanitize_rejects_non_dict_and_out_of_range():
 
 def test_roundtrip(tmp_path):
     p = str(tmp_path / "sub" / "state.json")
-    st = {"folder": "/m", "index": 3, "shuffle": True, "repeat": 2}
+    st = {"folder": "/m", "track": "/m/a.mp3", "index": 3, "shuffle": True, "repeat": 2}
     save_state(st, p)
     assert load_state(p) == st
 
@@ -26,3 +26,7 @@ def test_corrupt_file_gives_defaults(tmp_path):
     assert load_state(str(p)) == DEFAULTS
     p.write_text(json.dumps({"repeat": "x"}))
     assert load_state(str(p)) == DEFAULTS
+
+
+def test_track_must_be_string():
+    assert sanitize({"track": 5})["track"] is None

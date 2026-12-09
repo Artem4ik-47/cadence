@@ -2,7 +2,6 @@
 
 import os
 import shutil
-import sys
 import threading
 from pathlib import Path
 
@@ -42,7 +41,10 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.shut_down = False
         self.art_gen = 0
         self.ctx_track = None
-        self.restore_index = 0
+        self.scan_gen = 0
+        self.saved = {}
+        self.seek_src = None
+        self.seek_target = 0.0
 
         self.tint = Gtk.CssProvider()
         base = Gtk.CssProvider()
@@ -358,8 +360,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.set_visible(False)
 
     def quit_app(self):
-        """Ctrl+Q: save state, stop playback and exit."""
-        self.shutdown()
+        """Ctrl+Q: quit the app; CadenceApp.do_shutdown saves state and stops playback."""
         self.get_application().quit()
 
     # ---------- Library ----------
@@ -377,16 +378,35 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         dlg.select_folder(self, None, done)
 
-    def open_folder(self, path, autoplay=False):
+    def open_folder(self, path, autoplay=False, track=None, index=0):
+        """Scan `path` in the background, then show it.
+
+        `track` (a file path) and `index` say where to start; a newer call
+        supersedes any scan still running.
+        """
+        self.scan_gen += 1
+        gen = self.scan_gen
         self.empty.set_description("Scanning…")
 
         def work():
-            tracks = scan_folder(path)
-            GLib.idle_add(self.set_tracks, path, tracks, autoplay)
+            try:
+                tracks = scan_folder(path)
+            except Exception as e:  # keep the UI from sticking on "Scanning…"
+                GLib.idle_add(self.scan_failed, gen, str(e))
+                return
+            GLib.idle_add(self.set_tracks, gen, path, tracks, autoplay, track, index)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def set_tracks(self, folder, tracks, autoplay):
+    def scan_failed(self, gen, message):
+        if gen == self.scan_gen:
+            self.empty.set_description(f"Couldn’t read that folder: {message}")
+            self.stack.set_visible_child_name("empty")
+        return False
+
+    def set_tracks(self, gen, folder, tracks, autoplay, track=None, index=0):
+        if gen != self.scan_gen:  # a newer folder was requested meanwhile
+            return False
         self.folder = folder
         self.player.load(tracks)
         self.art_gen += 1  # cancels any artwork loader still running for the old folder
@@ -396,7 +416,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         if not tracks:
             self.empty.set_description("No audio files found in that folder.")
             self.stack.set_visible_child_name("empty")
-            return
+            return False
         for i, t in enumerate(tracks):
             row = self.make_row(i, t)
             self.rows.append(row)
@@ -405,12 +425,16 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.folder_lbl.set_label(os.path.basename(folder.rstrip("/")) or folder)
         self.count_lbl.set_label(f"{len(tracks)} tracks")
         self.stack.set_visible_child_name("player")
+        # Prefer the remembered file; fall back to its old position, then the start.
+        i = next((k for k, t in enumerate(tracks) if t.path == track), None)
+        if i is None:
+            i = index if 0 <= index < len(tracks) else 0
         if autoplay:
-            self.player.play_index(0)
+            self.player.play_index(i)
         else:
-            i = self.restore_index if 0 <= self.restore_index < len(tracks) else 0
             self.player.select(i)
             self.show_track(i)
+        return False
 
     def make_row(self, i, t):
         row = Adw.ActionRow(
@@ -499,10 +523,19 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.player.set_repeat((self.player.repeat + 1) % 3)
 
     def on_seek(self, _s, _st, value):
-        self.player.seek_to(value)
+        """Dragging fires this continuously; seek once the slider settles."""
+        self.seek_target = value
+        self.t_cur.set_label(fmt(value))
+        if self.seek_src is not None:
+            GLib.source_remove(self.seek_src)
+        self.seek_src = GLib.timeout_add(150, self.apply_seek)
         return False
 
-    # Player signals
+    def apply_seek(self):
+        self.seek_src = None
+        self.player.seek_to(self.seek_target)
+        return False
+
     def on_track_changed(self, _player, i):
         self.show_track(i)
 
@@ -674,7 +707,7 @@ class CadenceWindow(Adw.ApplicationWindow):
             if p.poll_duration():
                 self.scale.set_range(0, p.duration)
             pos = p.query_position()
-            if pos is not None:
+            if pos is not None and self.seek_src is None:  # not while the user drags
                 self.scale.set_value(pos)
                 self.t_cur.set_label(fmt(pos))
                 self.t_rem.set_label("-" + fmt(max(0, p.duration - pos)))
@@ -687,24 +720,26 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     # ---------- Persistence ----------
     def load_state(self):
-        s = load_state()
+        """Restore shuffle/repeat now; the folder is opened by restore_session()."""
+        self.saved = load_state()
         self.player.set_volume(1.0)
-        self.player.set_shuffle(s["shuffle"])
-        self.player.set_repeat(s["repeat"])
-        self.restore_index = s["index"]
-        folder = (
-            sys.argv[1]
-            if len(sys.argv) > 1 and os.path.isdir(sys.argv[1])
-            else s["folder"]
-        )
+        self.player.set_shuffle(self.saved["shuffle"])
+        self.player.set_repeat(self.saved["repeat"])
+
+    def restore_session(self):
+        folder = self.saved.get("folder")
         if folder and os.path.isdir(folder):
-            self.open_folder(folder, autoplay=len(sys.argv) > 1)
+            self.open_folder(
+                folder, track=self.saved["track"], index=self.saved["index"]
+            )
 
     def save_state(self):
         p = self.player
+        cur = p.current
         save_state(
             {
                 "folder": self.folder,
+                "track": cur.path if cur else None,
                 "index": p.index or 0,
                 "shuffle": p.shuffle,
                 "repeat": p.repeat,

@@ -5,7 +5,7 @@ import os
 
 from .config import CONFIG
 
-DEFAULTS = {"folder": None, "index": 0, "shuffle": False, "repeat": 0}
+DEFAULTS = {"folder": None, "track": None, "index": 0, "shuffle": False, "repeat": 0}
 
 
 def sanitize(raw):
@@ -15,6 +15,8 @@ def sanitize(raw):
         return s
     if isinstance(raw.get("folder"), str):
         s["folder"] = raw["folder"]
+    if isinstance(raw.get("track"), str):
+        s["track"] = raw["track"]
     idx = raw.get("index")
     if isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0:
         s["index"] = idx

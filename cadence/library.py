@@ -60,7 +60,10 @@ def scan_folder(root):
     for dirpath, _dirs, files in os.walk(root):
         for fn in files:
             if os.path.splitext(fn)[1].lower() in AUDIO_EXT:
-                tracks.append(read_track(os.path.join(dirpath, fn)))
+                try:
+                    tracks.append(read_track(os.path.join(dirpath, fn)))
+                except (OSError, ValueError):
+                    continue
     tracks.sort(
         key=lambda t: (
             natural(os.path.dirname(t.path)),
