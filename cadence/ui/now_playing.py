@@ -31,6 +31,7 @@ class NowPlaying(Gtk.Box):
         self.player = player
         self.seek_src = None
         self.seek_target = 0.0
+        self.tick_src = None  # position timer; only runs while it's needed
         self.set_size_request(360, -1)
 
         self.cover = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
@@ -113,7 +114,9 @@ class NowPlaying(Gtk.Box):
 
         player.connect("state-changed", self.on_state_changed)
         player.connect("modes-changed", self.on_modes_changed)
-        GLib.timeout_add(400, self.tick)
+        player.connect("seeked", lambda *_: GLib.timeout_add(100, self.tick_once))
+        self.connect("map", lambda *_: self.update_ticker())
+        self.connect("unmap", lambda *_: self.update_ticker())
 
     # ----- showing a track -----
     def show_track(self, t):
@@ -142,6 +145,7 @@ class NowPlaying(Gtk.Box):
         )
         if not self.player.started:
             self.scale.set_value(0)
+        self.update_ticker()
 
     def on_modes_changed(self, *_):
         p = self.player
@@ -154,6 +158,7 @@ class NowPlaying(Gtk.Box):
         """Dragging fires this continuously; seek once the slider settles."""
         self.seek_target = value
         self.t_cur.set_label(fmt(value))
+        self.t_rem.set_label("-" + fmt(max(0, self.player.duration - value)))
         if self.seek_src is not None:
             GLib.source_remove(self.seek_src)
         self.seek_src = GLib.timeout_add(150, self.apply_seek)
@@ -162,6 +167,20 @@ class NowPlaying(Gtk.Box):
     def apply_seek(self):
         self.seek_src = None
         self.player.seek_to(self.seek_target)
+        return False
+
+    def update_ticker(self):
+        """Poll the position only while playing and visible (not paused/hidden)."""
+        want = self.player.playing and self.get_mapped()
+        if want and self.tick_src is None:
+            self.tick()  # catch up immediately, e.g. after the window is shown again
+            self.tick_src = GLib.timeout_add(400, self.tick)
+        elif not want and self.tick_src is not None:
+            GLib.source_remove(self.tick_src)
+            self.tick_src = None
+
+    def tick_once(self):
+        self.tick()
         return False
 
     def tick(self):

@@ -247,8 +247,9 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     # ---------- Removing tracks ----------
     def selected_track(self):
-        """The highlighted playlist row, falling back to the current track."""
-        return self.playlist.selected_track() or self.player.current
+        """The highlighted playlist row. No fallback: with nothing highlighted, Del
+        must not guess and trash whatever happens to be playing."""
+        return self.playlist.selected_track()
 
     def trash_selected(self):
         """Del: move to Trash right away (it can be restored from there)."""
