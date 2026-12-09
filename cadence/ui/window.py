@@ -1,18 +1,18 @@
 """Main window: layout, actions and playback glue."""
 
 import os
-import random
 import shutil
 import sys
 import threading
 from pathlib import Path
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gst, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gtk
 
 from ..artwork import dominant_color, load_cover, load_thumb, save_art
 from ..config import ART_PX, CACHE_DIR
 from ..library import scan_folder
 from ..mpris import Mpris
+from ..player import Player
 from ..state import load_state, save_state
 
 CSS_PATH = Path(__file__).with_name("style.css")
@@ -34,31 +34,15 @@ class CadenceWindow(Adw.ApplicationWindow):
         super().__init__(
             application=app, title="Cadence", default_width=1100, default_height=740
         )
-        self.tracks, self.rows, self.history = [], [], []
-        self.index = None
-        self.pending = None
-        self.started = False
-        self.playing = False
+        self.player = Player()
+        self.rows = []
         self.mpris = None
         self.art_path = None
-        self.repeat = 0  # 0 off, 1 all, 2 one
-        self.duration = 0.0
         self.folder = None
         self.shut_down = False
-        self.skip_pending = False
-        self.volume = 1.0
         self.art_gen = 0
         self.ctx_track = None
-
-        Gst.init(None)
-        self.pb = Gst.ElementFactory.make("playbin3", "player")
-        self.pb.set_property("video-sink", Gst.ElementFactory.make("fakesink", None))
-        self.pb.connect("about-to-finish", self.on_about_to_finish)
-        bus = self.pb.get_bus()
-        bus.add_signal_watch()
-        bus.connect("message::stream-start", self.on_stream_start)
-        bus.connect("message::eos", self.on_eos)
-        bus.connect("message::error", self.on_error)
+        self.restore_index = 0
 
         self.tint = Gtk.CssProvider()
         base = Gtk.CssProvider()
@@ -73,8 +57,12 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         self.build_ui()
         self.add_actions()
+        self.player.connect("track-changed", self.on_track_changed)
+        self.player.connect("state-changed", self.on_state_changed)
+        self.player.connect("modes-changed", self.on_modes_changed)
+        self.player.connect("error", lambda _p, text: self.toast(text))
         self.load_state()
-        self.mpris = Mpris(self)
+        self.mpris = Mpris(self.player, self)
         GLib.timeout_add(400, self.tick)
         self.connect("close-request", self.on_close)
 
@@ -129,7 +117,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         )
         self.shuffle_btn.add_css_class("flat")
         self.shuffle_btn.add_css_class("circular")
-        self.shuffle_btn.connect("toggled", lambda *_: self.mp("Shuffle"))
+        self.shuffle_btn.connect(
+            "toggled", lambda *_: self.player.set_shuffle(self.shuffle_btn.get_active())
+        )
         prev = Gtk.Button(
             icon_name="media-skip-backward-symbolic", tooltip_text="Previous"
         )
@@ -147,8 +137,8 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.play_btn.add_css_class("circular")
         self.play_btn.add_css_class("suggested-action")
         self.play_btn.add_css_class("play-btn")
-        prev.connect("clicked", lambda *_: self.go_prev())
-        nxt.connect("clicked", lambda *_: self.go_next())
+        prev.connect("clicked", lambda *_: self.player.go_prev())
+        nxt.connect("clicked", lambda *_: self.player.go_next())
         self.play_btn.connect("clicked", lambda *_: self.toggle_play())
         self.repeat_btn.connect("clicked", self.on_repeat)
 
@@ -288,8 +278,8 @@ class CadenceWindow(Adw.ApplicationWindow):
             self.get_application().set_accels_for_action(f"win.{name}", accels)
 
         act("toggle", self.toggle_play, ["space"])
-        act("next", self.go_next, ["<Alt>Right"])
-        act("prev", self.go_prev, ["<Alt>Left"])
+        act("next", self.player.go_next, ["<Alt>Right"])
+        act("prev", self.player.go_prev, ["<Alt>Left"])
         act("open", self.choose_folder, ["<Primary>o"])
         act("find", self.open_search, ["<Primary>f"])
         act("ctx-trash", lambda: self.trash_track(self.ctx_track), [])
@@ -341,8 +331,9 @@ class CadenceWindow(Adw.ApplicationWindow):
             self.close_search()
         self.set_focus(None)
         # The highlighted row always means "now playing"; drop any other selection.
-        if self.index is not None and 0 <= self.index < len(self.rows):
-            self.listbox.select_row(self.rows[self.index])
+        idx = self.player.index
+        if idx is not None and 0 <= idx < len(self.rows):
+            self.listbox.select_row(self.rows[idx])
         else:
             self.listbox.unselect_all()
 
@@ -396,12 +387,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         threading.Thread(target=work, daemon=True).start()
 
     def set_tracks(self, folder, tracks, autoplay):
-        self.folder, self.tracks = folder, tracks
-        self.index, self.pending, self.history, self.started = None, None, [], False
-        self.skip_pending = False
-        self.playing = False
+        self.folder = folder
+        self.player.load(tracks)
         self.art_gen += 1  # cancels any artwork loader still running for the old folder
-        self.pb.set_state(Gst.State.NULL)
         while (row := self.listbox.get_row_at_index(0)) is not None:
             self.listbox.remove(row)
         self.rows = []
@@ -418,14 +406,11 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.count_lbl.set_label(f"{len(tracks)} tracks")
         self.stack.set_visible_child_name("player")
         if autoplay:
-            self.play_index(0)
+            self.player.play_index(0)
         else:
-            self.index = (
-                self.restore_index
-                if 0 <= getattr(self, "restore_index", 0) < len(tracks)
-                else 0
-            )
-            self.show_track(self.index)
+            i = self.restore_index if 0 <= self.restore_index < len(tracks) else 0
+            self.player.select(i)
+            self.show_track(i)
 
     def make_row(self, i, t):
         row = Adw.ActionRow(
@@ -502,127 +487,42 @@ class CadenceWindow(Adw.ApplicationWindow):
         return q in f"{t.title} {t.artist} {t.album}".lower()
 
     def on_row_activated(self, _lb, row):
-        self.history.append(self.index) if self.index is not None else None
-        self.play_index(row.get_index())
+        self.player.play_index(row.get_index())
 
     # ---------- Playback ----------
-    def next_index(self):
-        n = len(self.tracks)
-        if not n or self.index is None:
-            return None
-        cur = self.index if self.pending is None else self.pending
-        if self.repeat == 2:
-            return cur
-        if self.shuffle_btn.get_active():
-            if n == 1:
-                return 0 if self.repeat == 1 else None
-            return random.choice([i for i in range(n) if i != cur])
-        if cur + 1 < n:
-            return cur + 1
-        return 0 if self.repeat == 1 else None
-
-    def play_index(self, i):
-        self.pending = None
-        self.skip_pending = False
-        self.pb.set_state(Gst.State.NULL)
-        self.pb.set_property("uri", self.tracks[i].uri)
-        self.pb.set_state(Gst.State.PLAYING)
-        self.index, self.started, self.playing = i, True, True
-        self.show_track(i)
-        self.update_play_icon()
-
     def toggle_play(self):
-        if not self.tracks:
+        if not self.player.tracks:
             return self.choose_folder()
-        if not self.started:
-            return self.play_index(self.index or 0)
-        self.playing = not self.playing
-        self.pb.set_state(Gst.State.PLAYING if self.playing else Gst.State.PAUSED)
-        self.update_play_icon()
-
-    def update_play_icon(self):
-        self.play_btn.set_icon_name(
-            "media-playback-pause-symbolic"
-            if self.playing
-            else "media-playback-start-symbolic"
-        )
-        self.mp("PlaybackStatus")
-
-    def go_next(self):
-        if not self.tracks:
-            return
-        nxt = self.next_index() if self.index is not None else 0
-        if nxt is None:
-            nxt = 0
-        if self.index is not None:
-            self.history.append(self.index)
-        self.play_index(nxt)
-
-    def go_prev(self):
-        if not self.tracks:
-            return
-        ok, pos = self.pb.query_position(Gst.Format.TIME)
-        if self.started and ok and pos > 3 * Gst.SECOND:
-            self.pb.seek_simple(
-                Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0
-            )
-            return
-        if self.history:
-            self.play_index(self.history.pop())
-        elif self.index:
-            self.play_index(self.index - 1)
+        self.player.toggle_play()
 
     def on_repeat(self, _b):
-        self.set_repeat((self.repeat + 1) % 3)
-
-    def set_repeat(self, n):
-        self.repeat = n
-        self.repeat_btn.set_icon_name(self.REPEAT_ICONS[self.repeat])
-        self.repeat_btn.set_tooltip_text(
-            ["Repeat: off", "Repeat: all", "Repeat: one"][self.repeat]
-        )
-        self.mp("LoopStatus")
+        self.player.set_repeat((self.player.repeat + 1) % 3)
 
     def on_seek(self, _s, _st, value):
-        if self.started:
-            self.seek_to(value)
+        self.player.seek_to(value)
         return False
 
-    # GStreamer callbacks. about-to-finish runs on a streaming thread: only set the uri here.
-    def on_about_to_finish(self, pb):
-        nxt = self.next_index()
-        if nxt is not None:
-            self.pending = nxt
-            pb.set_property("uri", self.tracks[nxt].uri)
+    # Player signals
+    def on_track_changed(self, _player, i):
+        self.show_track(i)
 
-    def on_stream_start(self, *_):
-        if self.skip_pending:
-            # The gapless next track was queued and then deleted: skip past it.
-            self.skip_pending = False
-            nxt = self.next_index()
-            if nxt is None:
-                self.stop()
-            else:
-                self.history.append(self.index)
-                self.play_index(nxt)
-            return
-        if self.pending is not None:
-            self.history.append(self.index)
-            self.index, self.pending = self.pending, None
-            self.show_track(self.index)
+    def on_state_changed(self, *_):
+        playing = self.player.playing
+        self.play_btn.set_icon_name(
+            "media-playback-pause-symbolic"
+            if playing
+            else "media-playback-start-symbolic"
+        )
+        if not self.player.started:
+            self.scale.set_value(0)
 
-    def on_eos(self, *_):
-        self.pb.set_state(Gst.State.NULL)
-        self.started = False
-        self.playing = False
-        self.scale.set_value(0)
-        self.update_play_icon()
-
-    def on_error(self, _bus, msg):
-        err, dbg = msg.parse_error()
-        print("GStreamer error:", err.message, dbg, file=sys.stderr)
-        if self.index is not None and self.index + 1 < len(self.tracks):
-            self.play_index(self.index + 1)
+    def on_modes_changed(self, *_):
+        p = self.player
+        self.shuffle_btn.set_active(p.shuffle)
+        self.repeat_btn.set_icon_name(self.REPEAT_ICONS[p.repeat])
+        self.repeat_btn.set_tooltip_text(
+            ["Repeat: off", "Repeat: all", "Repeat: one"][p.repeat]
+        )
 
     # ---------- Removing tracks ----------
     def selected_track(self):
@@ -630,9 +530,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         row = self.listbox.get_selected_row()
         if row is not None:
             return row._track
-        if self.index is not None and self.tracks:
-            return self.tracks[self.index]
-        return None
+        return self.player.current
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=3))
@@ -685,29 +583,20 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     def drop_track(self, t):
         """Take a track out of the playlist and keep every index pointing at the right song."""
-        i = next((k for k, x in enumerate(self.tracks) if x is t), None)
-        if (
-            i is None
-        ):  # already gone (e.g. the list was reloaded while the dialog was open)
+        p = self.player
+        i = next((k for k, x in enumerate(p.tracks) if x is t), None)
+        if i is None:  # already gone (e.g. the list was reloaded while the dialog was open)
             return
-        was_current = i == self.index
-        was_playing = self.started and self.playing
-
-        del self.tracks[i]
+        was_current = i == p.index
         self.listbox.remove(self.rows.pop(i))
         for r in self.rows[i:]:
             r._num.set_label(str(r.get_index() + 1))
-        self.history = [k - 1 if k > i else k for k in self.history if k != i]
-        if self.pending == i:
-            self.pending, self.skip_pending = None, True
-        elif self.pending is not None and self.pending > i:
-            self.pending -= 1
 
-        n = len(self.tracks)
+        p.remove(i)  # may start the next track, which calls show_track via the signal
+        n = len(p.tracks)
         self.count_lbl.set_label(f"{n} tracks")
         if not n:
-            self.stop()
-            self.index, self.art_path = None, None
+            self.art_path = None
             self.set_title("Cadence")
             self.set_tint(None)
             self.empty.set_description("No audio files left in that folder.")
@@ -721,18 +610,7 @@ class CadenceWindow(Adw.ApplicationWindow):
                 "CanSeek",
             )
             return
-
-        if was_current:
-            nxt = i if i < n else 0  # the track that followed it in the list
-            if was_playing:
-                self.play_index(nxt)
-            else:
-                self.stop()
-                self.index = nxt
-                self.show_track(nxt)
-        else:
-            if self.index is not None and self.index > i:
-                self.index -= 1
+        if not was_current:
             self.listbox.select_row(self.rows[min(i, n - 1)])
         # Keep focus in the list so Del can be pressed again on the next track.
         row = self.listbox.get_selected_row()
@@ -741,12 +619,12 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     # ---------- Now playing ----------
     def show_track(self, i):
-        t = self.tracks[i]
+        t = self.player.tracks[i]
         self.title_lbl.set_label(t.title)
         self.artist_lbl.set_label(t.artist or "Unknown artist")
         self.album_lbl.set_label(t.album)
         self.set_title(f"{t.title} · Cadence")
-        self.duration = t.length
+        self.player.duration = t.length
         self.scale.set_range(0, max(t.length, 1))
         self.scale.set_value(0)
         self.t_cur.set_label("0:00")
@@ -791,17 +669,15 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.tint.load_from_string(css)
 
     def tick(self):
-        if self.started:
-            ok, pos = self.pb.query_position(Gst.Format.TIME)
-            ok2, dur = self.pb.query_duration(Gst.Format.TIME)
-            if ok2 and dur > 0 and abs(dur / Gst.SECOND - self.duration) > 0.5:
-                self.duration = dur / Gst.SECOND
-                self.scale.set_range(0, self.duration)
-            if ok:
-                p = pos / Gst.SECOND
-                self.scale.set_value(p)
-                self.t_cur.set_label(fmt(p))
-                self.t_rem.set_label("-" + fmt(max(0, self.duration - p)))
+        p = self.player
+        if p.started:
+            if p.poll_duration():
+                self.scale.set_range(0, p.duration)
+            pos = p.query_position()
+            if pos is not None:
+                self.scale.set_value(pos)
+                self.t_cur.set_label(fmt(pos))
+                self.t_rem.set_label("-" + fmt(max(0, p.duration - pos)))
         return True
 
     # ---------- MPRIS helpers ----------
@@ -809,39 +685,12 @@ class CadenceWindow(Adw.ApplicationWindow):
         if self.mpris:
             self.mpris.changed(*props)
 
-    def set_volume(self, v):
-        """No slider any more: playback runs at full level and the system volume
-        does the rest. MPRIS clients can still set it, since the spec requires it."""
-        self.volume = min(max(v, 0.0), 1.0)
-        self.pb.set_property("volume", self.volume**3)
-        self.mp("Volume")
-
-    def position(self):
-        ok, pos = self.pb.query_position(Gst.Format.TIME)
-        return pos / Gst.SECOND if ok and self.started else 0.0
-
-    def seek_to(self, sec):
-        if self.started:
-            self.pb.seek_simple(
-                Gst.Format.TIME,
-                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-                int(max(0, sec) * Gst.SECOND),
-            )
-            if self.mpris:
-                self.mpris.seeked(sec)
-
-    def stop(self):
-        self.pb.set_state(Gst.State.NULL)
-        self.started = self.playing = False
-        self.scale.set_value(0)
-        self.update_play_icon()
-
     # ---------- Persistence ----------
     def load_state(self):
         s = load_state()
-        self.set_volume(1.0)
-        self.shuffle_btn.set_active(s["shuffle"])
-        self.set_repeat(s["repeat"])
+        self.player.set_volume(1.0)
+        self.player.set_shuffle(s["shuffle"])
+        self.player.set_repeat(s["repeat"])
         self.restore_index = s["index"]
         folder = (
             sys.argv[1]
@@ -852,12 +701,13 @@ class CadenceWindow(Adw.ApplicationWindow):
             self.open_folder(folder, autoplay=len(sys.argv) > 1)
 
     def save_state(self):
+        p = self.player
         save_state(
             {
                 "folder": self.folder,
-                "index": self.index or 0,
-                "shuffle": self.shuffle_btn.get_active(),
-                "repeat": self.repeat,
+                "index": p.index or 0,
+                "shuffle": p.shuffle,
+                "repeat": p.repeat,
             }
         )
 
@@ -866,7 +716,7 @@ class CadenceWindow(Adw.ApplicationWindow):
             return
         self.shut_down = True
         self.save_state()
-        self.pb.set_state(Gst.State.NULL)
+        self.player.shutdown()
         shutil.rmtree(CACHE_DIR, ignore_errors=True)
 
     def on_close(self, *_):

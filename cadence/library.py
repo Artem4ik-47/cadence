@@ -1,5 +1,6 @@
 """Track model and folder scanning. No GTK imports, so it is testable headless."""
 
+import itertools
 import os
 import re
 from pathlib import Path
@@ -8,6 +9,8 @@ import mutagen
 
 from .config import AUDIO_EXT
 
+_uids = itertools.count()
+
 
 def natural(s):
     return [int(p) if p.isdecimal() else p.lower() for p in re.split(r"(\d+)", s)]
@@ -15,6 +18,7 @@ def natural(s):
 
 class Track:
     def __init__(self, path):
+        self.uid = next(_uids)  # stable id (unlike the list index) for MPRIS
         self.path = path
         self.uri = Path(path).absolute().as_uri()
         self.title = os.path.splitext(os.path.basename(path))[0]
