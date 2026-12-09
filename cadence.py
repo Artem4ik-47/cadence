@@ -50,6 +50,11 @@ BASE_CSS = """
 .now-icon { color: @accent_color; }
 .seek trough { min-height: 6px; border-radius: 3px; }
 .seek highlight { border-radius: 3px; }
+/* Let the cover-tinted gradient behind the window show through the playlist. */
+.tinted .sidebar-pane, .tinted .navigation-sidebar { background: none; }
+/* When the window is narrow the playlist floats over the player, so it needs
+   an opaque base (set_tint layers the cover gradient on top of it). */
+.tinted.collapsed .sidebar-pane { background-color: @window_bg_color; }
 """
 
 
@@ -297,7 +302,7 @@ class Mpris:
             "MaximumRate": V("d", 1.0),
             "Shuffle": V("b", w.shuffle_btn.get_active()),
             "Metadata": V("a{sv}", self.metadata()),
-            "Volume": V("d", w.vol.get_value()),
+            "Volume": V("d", w.volume),
             "Position": V("x", int(w.position() * 1e6)),
             "CanGoNext": V("b", has),
             "CanGoPrevious": V("b", has),
@@ -319,7 +324,7 @@ class Mpris:
         elif prop == "Shuffle":
             w.shuffle_btn.set_active(v)
         elif prop == "Volume":
-            w.vol.set_value(min(max(v, 0.0), 1.0))
+            w.set_volume(v)
         else:
             return False
         return True
@@ -393,6 +398,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.duration = 0.0
         self.folder = None
         self.shut_down = False
+        self.volume = 1.0
 
         Gst.init(None)
         self.pb = Gst.ElementFactory.make("playbin3", "player")
@@ -501,16 +507,6 @@ class CadenceWindow(Adw.ApplicationWindow):
             w.set_valign(Gtk.Align.CENTER)
             controls.append(w)
 
-        self.vol = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.02)
-        self.vol.set_draw_value(False)
-        self.vol.set_value(0.8)
-        self.vol.set_size_request(140, -1)
-        self.vol.connect("value-changed", self.on_volume)
-        vol_box = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
-        vol_box.append(Gtk.Image(icon_name="audio-volume-low-symbolic", opacity=0.6))
-        vol_box.append(self.vol)
-        vol_box.append(Gtk.Image(icon_name="audio-volume-high-symbolic", opacity=0.6))
-
         player = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=6,
@@ -530,8 +526,6 @@ class CadenceWindow(Adw.ApplicationWindow):
         player.append(times)
         controls.set_margin_top(10)
         player.append(controls)
-        vol_box.set_margin_top(22)
-        player.append(vol_box)
 
         # Empty state
         empty = Adw.StatusPage(
@@ -595,6 +589,15 @@ class CadenceWindow(Adw.ApplicationWindow):
         tv.set_top_bar_style(Adw.ToolbarStyle.FLAT)
         self.tinted = tv
         tv.add_css_class("tinted")
+
+        def on_collapsed(*_):
+            if split.get_collapsed():
+                tv.add_css_class("collapsed")
+            else:
+                tv.remove_css_class("collapsed")
+
+        split.connect("notify::collapsed", on_collapsed)
+        on_collapsed()
         self.set_content(tv)
 
     def add_actions(self):
@@ -866,9 +869,12 @@ class CadenceWindow(Adw.ApplicationWindow):
         if r is None:
             css = ".tinted { background: none; }"
         else:
+            grad = (
+                f"linear-gradient(160deg, rgba({r},{g},{b},.45), @window_bg_color 78%)"
+            )
             css = (
-                f".tinted {{ background: linear-gradient(160deg, rgba({r},{g},{b},.45), "
-                f"@window_bg_color 78%); }}"
+                f".tinted {{ background: {grad}; }}\n"
+                f".tinted.collapsed .sidebar-pane {{ background-image: {grad}; }}"
             )
         self.tint.load_from_string(css)
 
@@ -891,8 +897,11 @@ class CadenceWindow(Adw.ApplicationWindow):
         if self.mpris:
             self.mpris.changed(*props)
 
-    def on_volume(self, s):
-        self.pb.set_property("volume", s.get_value() ** 3)
+    def set_volume(self, v):
+        """No slider any more: playback runs at full level and the system volume
+        does the rest. MPRIS clients can still set it, since the spec requires it."""
+        self.volume = min(max(v, 0.0), 1.0)
+        self.pb.set_property("volume", self.volume**3)
         self.mp("Volume")
 
     def position(self):
@@ -940,7 +949,7 @@ class CadenceWindow(Adw.ApplicationWindow):
                 s = json.load(f)
         except (OSError, ValueError):
             s = {}
-        self.vol.set_value(s.get("volume", 0.8))
+        self.set_volume(1.0)
         self.shuffle_btn.set_active(s.get("shuffle", False))
         self.repeat = (s.get("repeat", 0) - 1) % 3
         self.on_repeat(None)
@@ -960,7 +969,6 @@ class CadenceWindow(Adw.ApplicationWindow):
                 json.dump(
                     {
                         "folder": self.folder,
-                        "volume": self.vol.get_value(),
                         "index": self.index or 0,
                         "shuffle": self.shuffle_btn.get_active(),
                         "repeat": self.repeat,
