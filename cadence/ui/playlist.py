@@ -6,7 +6,7 @@ import threading
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
-from ..artwork import load_thumb
+from ..artwork import load_thumb, texture_from_pixbuf
 from ..config import ART_PX
 from .track_row import TrackItem, TrackRow
 
@@ -312,5 +312,5 @@ class Playlist(Gtk.Box):
 
     def set_art(self, item, pix, gen):
         if gen == self.art_gen:
-            item.art = Gdk.Texture.new_for_pixbuf(pix)
+            item.art = texture_from_pixbuf(pix)
         return False

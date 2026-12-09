@@ -135,6 +135,17 @@ def load_thumb(path, size, cache):
     return None
 
 
+def texture_from_pixbuf(pb):
+    """A Gdk.Texture with the pixbuf's pixels (Gdk.Texture.new_for_pixbuf is deprecated).
+
+    Safe to call off the main thread: textures are immutable once created.
+    """
+    fmt = Gdk.MemoryFormat.R8G8B8A8 if pb.get_has_alpha() else Gdk.MemoryFormat.R8G8B8
+    return Gdk.MemoryTexture.new(
+        pb.get_width(), pb.get_height(), fmt, pb.read_pixel_bytes(), pb.get_rowstride()
+    )
+
+
 def cover_texture(pix):
     """Constant-size square texture for the now-playing cover (safe off the main thread).
 
@@ -142,14 +153,14 @@ def cover_texture(pix):
     it costs a redraw instead of a window-wide relayout.
     """
     sq = square_thumb(pix, COVER_PX)
-    return Gdk.Texture.new_for_pixbuf(sq) if sq else None
+    return texture_from_pixbuf(sq) if sq else None
 
 
 def blank_cover_texture():
     """Transparent stand-in with the same size as a real cover."""
     pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, COVER_PX, COVER_PX)
     pb.fill(0)
-    return Gdk.Texture.new_for_pixbuf(pb)
+    return texture_from_pixbuf(pb)
 
 
 def dominant_color(pix):

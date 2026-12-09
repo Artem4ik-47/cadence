@@ -79,10 +79,13 @@ class Mpris:
 
     def on_bus(self, conn, _name):
         self.conn = conn
+        # register_object is deprecated since GLib 2.84; PyGObject turns plain
+        # callables into the GClosures that the replacement expects.
+        register = getattr(
+            conn, "register_object_with_closures2", None
+        ) or conn.register_object
         for iface in self.node.interfaces:
-            conn.register_object(
-                self.PATH, iface, self.on_call, self.on_get, self.on_set
-            )
+            register(self.PATH, iface, self.on_call, self.on_get, self.on_set)
 
     def metadata(self):
         p = self.player
