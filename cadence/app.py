@@ -4,7 +4,21 @@ import os
 import signal
 import sys
 
+import gi
 from gi.repository import Adw, Gio, GLib
+
+try:  # GLib >= 2.80 moved the Unix-only helpers into their own namespace
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+
+    def unix_signal_add(sig, callback):
+        return GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, callback)
+
+except (ValueError, ImportError):  # older GLib
+
+    def unix_signal_add(sig, callback):
+        return GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, callback)
+
 
 from .config import APP_ID
 from .ui.window import CadenceWindow
@@ -50,5 +64,5 @@ class CadenceApp(Adw.Application):
 def main():
     app = CadenceApp()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: app.quit() or False)
+        unix_signal_add(sig, lambda: app.quit() or False)
     return app.run(sys.argv)
