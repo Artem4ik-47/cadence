@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cadence: a gapless, folder-based music player for GNOME (GTK4 + libadwaita + GStreamer)."""
+
 import hashlib
 import json
 import os
@@ -21,7 +22,19 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Graphene, Gst, Gtk  # 
 import mutagen  # noqa: E402
 
 APP_ID = "io.github.cadence.Player"
-AUDIO_EXT = {".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".wav", ".wma", ".aiff", ".ape"}
+AUDIO_EXT = {
+    ".mp3",
+    ".flac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".m4a",
+    ".aac",
+    ".wav",
+    ".wma",
+    ".aiff",
+    ".ape",
+}
 COVER_NAMES = {"cover", "folder", "front", "album", "artwork"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 CONFIG = os.path.join(GLib.get_user_config_dir(), "cadence", "state.json")
@@ -90,7 +103,14 @@ def scan_folder(root):
         for fn in files:
             if os.path.splitext(fn)[1].lower() in AUDIO_EXT:
                 tracks.append(read_track(os.path.join(dirpath, fn)))
-    tracks.sort(key=lambda t: (natural(os.path.dirname(t.path)), t.disc, t.number, natural(os.path.basename(t.path))))
+    tracks.sort(
+        key=lambda t: (
+            natural(os.path.dirname(t.path)),
+            t.disc,
+            t.number,
+            natural(os.path.basename(t.path)),
+        )
+    )
     return tracks
 
 
@@ -179,6 +199,7 @@ V = GLib.Variant
 
 class Mpris:
     """Exposes the player on the session bus so Noctalia, playerctl, media keys etc. can control it."""
+
     ROOT = "org.mpris.MediaPlayer2"
     PLAYER = "org.mpris.MediaPlayer2.Player"
     PATH = "/org/mpris/MediaPlayer2"
@@ -187,25 +208,35 @@ class Mpris:
         self.win = win
         self.conn = None
         self.node = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
-        Gio.bus_own_name(Gio.BusType.SESSION, "org.mpris.MediaPlayer2.cadence",
-                         Gio.BusNameOwnerFlags.NONE, self.on_bus, None, None)
+        Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            "org.mpris.MediaPlayer2.cadence",
+            Gio.BusNameOwnerFlags.NONE,
+            self.on_bus,
+            None,
+            None,
+        )
 
     def on_bus(self, conn, _name):
         self.conn = conn
         for iface in self.node.interfaces:
-            conn.register_object(self.PATH, iface, self.on_call, self.on_get, self.on_set)
+            conn.register_object(
+                self.PATH, iface, self.on_call, self.on_get, self.on_set
+            )
 
     def metadata(self):
         w = self.win
         if w.index is None or not w.tracks:
             return {}
         t = w.tracks[w.index]
-        m = {"mpris:trackid": V("o", f"/org/cadence/track/{w.index}"),
-             "mpris:length": V("x", int((w.duration or t.length) * 1e6)),
-             "xesam:title": V("s", t.title),
-             "xesam:album": V("s", t.album),
-             "xesam:artist": V("as", [t.artist] if t.artist else []),
-             "xesam:url": V("s", t.uri)}
+        m = {
+            "mpris:trackid": V("o", f"/org/cadence/track/{w.index}"),
+            "mpris:length": V("x", int((w.duration or t.length) * 1e6)),
+            "xesam:title": V("s", t.title),
+            "xesam:album": V("s", t.album),
+            "xesam:artist": V("as", [t.artist] if t.artist else []),
+            "xesam:url": V("s", t.uri),
+        }
         if w.art_path:
             m["mpris:artUrl"] = V("s", GLib.filename_to_uri(w.art_path, None))
         return m
@@ -213,20 +244,34 @@ class Mpris:
     def props(self, iface):
         w = self.win
         if iface == self.ROOT:
-            return {"CanQuit": V("b", True), "CanRaise": V("b", True), "HasTrackList": V("b", False),
-                    "Identity": V("s", "Cadence"), "DesktopEntry": V("s", APP_ID),
-                    "SupportedUriSchemes": V("as", ["file"]), "SupportedMimeTypes": V("as", [])}
+            return {
+                "CanQuit": V("b", True),
+                "CanRaise": V("b", True),
+                "HasTrackList": V("b", False),
+                "Identity": V("s", "Cadence"),
+                "DesktopEntry": V("s", APP_ID),
+                "SupportedUriSchemes": V("as", ["file"]),
+                "SupportedMimeTypes": V("as", []),
+            }
         has = bool(w.tracks)
         status = "Stopped" if not w.started else ("Playing" if w.playing else "Paused")
-        return {"PlaybackStatus": V("s", status),
-                "LoopStatus": V("s", ["None", "Playlist", "Track"][w.repeat]),
-                "Rate": V("d", 1.0), "MinimumRate": V("d", 1.0), "MaximumRate": V("d", 1.0),
-                "Shuffle": V("b", w.shuffle_btn.get_active()),
-                "Metadata": V("a{sv}", self.metadata()),
-                "Volume": V("d", w.vol.get_value()),
-                "Position": V("x", int(w.position() * 1e6)),
-                "CanGoNext": V("b", has), "CanGoPrevious": V("b", has), "CanPlay": V("b", has),
-                "CanPause": V("b", has), "CanSeek": V("b", has), "CanControl": V("b", True)}
+        return {
+            "PlaybackStatus": V("s", status),
+            "LoopStatus": V("s", ["None", "Playlist", "Track"][w.repeat]),
+            "Rate": V("d", 1.0),
+            "MinimumRate": V("d", 1.0),
+            "MaximumRate": V("d", 1.0),
+            "Shuffle": V("b", w.shuffle_btn.get_active()),
+            "Metadata": V("a{sv}", self.metadata()),
+            "Volume": V("d", w.vol.get_value()),
+            "Position": V("x", int(w.position() * 1e6)),
+            "CanGoNext": V("b", has),
+            "CanGoPrevious": V("b", has),
+            "CanPlay": V("b", has),
+            "CanPause": V("b", has),
+            "CanSeek": V("b", has),
+            "CanControl": V("b", True),
+        }
 
     def on_get(self, _c, _sender, _path, iface, prop):
         return self.props(iface).get(prop)
@@ -277,20 +322,32 @@ class Mpris:
             return
         allp = self.props(self.PLAYER)
         d = {n: allp[n] for n in names if n in allp}
-        self.conn.emit_signal(None, self.PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
-                              V("(sa{sv}as)", (self.PLAYER, d, [])))
+        self.conn.emit_signal(
+            None,
+            self.PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            V("(sa{sv}as)", (self.PLAYER, d, [])),
+        )
 
     def seeked(self, sec):
         if self.conn:
-            self.conn.emit_signal(None, self.PATH, self.PLAYER, "Seeked", V("(x)", (int(sec * 1e6),)))
+            self.conn.emit_signal(
+                None, self.PATH, self.PLAYER, "Seeked", V("(x)", (int(sec * 1e6),))
+            )
 
 
 class CadenceWindow(Adw.ApplicationWindow):
-    REPEAT_ICONS = ["media-playlist-consecutive-symbolic", "media-playlist-repeat-symbolic",
-                    "media-playlist-repeat-song-symbolic"]
+    REPEAT_ICONS = [
+        "media-playlist-consecutive-symbolic",
+        "media-playlist-repeat-symbolic",
+        "media-playlist-repeat-song-symbolic",
+    ]
 
     def __init__(self, app):
-        super().__init__(application=app, title="Cadence", default_width=1100, default_height=740)
+        super().__init__(
+            application=app, title="Cadence", default_width=1100, default_height=740
+        )
         self.tracks, self.rows, self.history = [], [], []
         self.index = None
         self.pending = None
@@ -316,8 +373,12 @@ class CadenceWindow(Adw.ApplicationWindow):
         base = Gtk.CssProvider()
         base.load_from_string(BASE_CSS)
         display = Gdk.Display.get_default()
-        Gtk.StyleContext.add_provider_for_display(display, base, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-        Gtk.StyleContext.add_provider_for_display(display, self.tint, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        Gtk.StyleContext.add_provider_for_display(
+            display, base, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        Gtk.StyleContext.add_provider_for_display(
+            display, self.tint, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
+        )
 
         self.build_ui()
         self.add_actions()
@@ -329,21 +390,31 @@ class CadenceWindow(Adw.ApplicationWindow):
     # ---------- UI ----------
     def build_ui(self):
         header = Adw.HeaderBar()
-        open_btn = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Open folder (Ctrl+O)")
+        open_btn = Gtk.Button(
+            icon_name="folder-open-symbolic", tooltip_text="Open folder (Ctrl+O)"
+        )
         open_btn.connect("clicked", lambda *_: self.choose_folder())
         header.pack_start(open_btn)
-        self.sidebar_toggle = Gtk.ToggleButton(icon_name="view-list-symbolic", active=True, tooltip_text="Playlist")
+        self.sidebar_toggle = Gtk.ToggleButton(
+            icon_name="view-list-symbolic", active=True, tooltip_text="Playlist"
+        )
         header.pack_end(self.sidebar_toggle)
 
         # Player pane
         self.cover = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
         self.cover.set_size_request(320, 320)
-        self.cover_icon = Gtk.Image(icon_name="audio-x-generic-symbolic", pixel_size=96, opacity=0.35)
-        overlay = Gtk.Overlay(child=self.cover, overflow=Gtk.Overflow.HIDDEN, halign=Gtk.Align.CENTER)
+        self.cover_icon = Gtk.Image(
+            icon_name="audio-x-generic-symbolic", pixel_size=96, opacity=0.35
+        )
+        overlay = Gtk.Overlay(
+            child=self.cover, overflow=Gtk.Overflow.HIDDEN, halign=Gtk.Align.CENTER
+        )
         overlay.add_overlay(self.cover_icon)
         overlay.add_css_class("cover-frame")
 
-        self.title_lbl = Gtk.Label(label="Nothing playing", ellipsize=3, max_width_chars=28)
+        self.title_lbl = Gtk.Label(
+            label="Nothing playing", ellipsize=3, max_width_chars=28
+        )
         self.title_lbl.add_css_class("track-title")
         self.artist_lbl = Gtk.Label(ellipsize=3, max_width_chars=40)
         self.artist_lbl.add_css_class("title-4")
@@ -362,14 +433,23 @@ class CadenceWindow(Adw.ApplicationWindow):
         times.append(self.t_cur)
         times.append(self.t_rem)
 
-        self.shuffle_btn = Gtk.ToggleButton(icon_name="media-playlist-shuffle-symbolic", tooltip_text="Shuffle")
+        self.shuffle_btn = Gtk.ToggleButton(
+            icon_name="media-playlist-shuffle-symbolic", tooltip_text="Shuffle"
+        )
         self.shuffle_btn.add_css_class("flat")
         self.shuffle_btn.add_css_class("circular")
         self.shuffle_btn.connect("toggled", lambda *_: self.mp("Shuffle"))
-        prev = Gtk.Button(icon_name="media-skip-backward-symbolic", tooltip_text="Previous")
+        prev = Gtk.Button(
+            icon_name="media-skip-backward-symbolic", tooltip_text="Previous"
+        )
         nxt = Gtk.Button(icon_name="media-skip-forward-symbolic", tooltip_text="Next")
-        self.play_btn = Gtk.Button(icon_name="media-playback-start-symbolic", tooltip_text="Play / Pause (Space)")
-        self.repeat_btn = Gtk.Button(icon_name=self.REPEAT_ICONS[0], tooltip_text="Repeat")
+        self.play_btn = Gtk.Button(
+            icon_name="media-playback-start-symbolic",
+            tooltip_text="Play / Pause (Space)",
+        )
+        self.repeat_btn = Gtk.Button(
+            icon_name=self.REPEAT_ICONS[0], tooltip_text="Repeat"
+        )
         for b in (prev, nxt, self.repeat_btn):
             b.add_css_class("flat")
             b.add_css_class("circular")
@@ -396,8 +476,15 @@ class CadenceWindow(Adw.ApplicationWindow):
         vol_box.append(self.vol)
         vol_box.append(Gtk.Image(icon_name="audio-volume-high-symbolic", opacity=0.6))
 
-        player = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER,
-                         halign=Gtk.Align.CENTER, margin_start=32, margin_end=32, margin_bottom=24)
+        player = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            valign=Gtk.Align.CENTER,
+            halign=Gtk.Align.CENTER,
+            margin_start=32,
+            margin_end=32,
+            margin_bottom=24,
+        )
         player.set_size_request(360, -1)
         player.append(overlay)
         for w, mt in ((self.title_lbl, 26), (self.artist_lbl, 0), (self.album_lbl, 0)):
@@ -412,8 +499,11 @@ class CadenceWindow(Adw.ApplicationWindow):
         player.append(vol_box)
 
         # Empty state
-        empty = Adw.StatusPage(icon_name="folder-music-symbolic", title="Pick your music",
-                               description="Choose a folder and every track inside it becomes your playlist.")
+        empty = Adw.StatusPage(
+            icon_name="folder-music-symbolic",
+            title="Pick your music",
+            description="Choose a folder and every track inside it becomes your playlist.",
+        )
         self.empty = empty
         btn = Gtk.Button(label="Open Folder", halign=Gtk.Align.CENTER)
         btn.add_css_class("pill")
@@ -426,25 +516,45 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.stack.add_named(player, "player")
 
         # Sidebar
-        self.folder_lbl = Gtk.Label(xalign=0, ellipsize=3, margin_start=14, margin_end=14, margin_top=12)
+        self.folder_lbl = Gtk.Label(
+            xalign=0, ellipsize=3, margin_start=14, margin_end=14, margin_top=12
+        )
         self.folder_lbl.add_css_class("heading")
-        self.count_lbl = Gtk.Label(xalign=0, margin_start=14, margin_bottom=6, opacity=0.6)
+        self.count_lbl = Gtk.Label(
+            xalign=0, margin_start=14, margin_bottom=6, opacity=0.6
+        )
         self.count_lbl.add_css_class("caption")
-        self.search = Gtk.SearchEntry(placeholder_text="Filter tracks", margin_start=10, margin_end=10, margin_bottom=8)
-        self.search.connect("search-changed", lambda *_: self.listbox.invalidate_filter())
+        self.search = Gtk.SearchEntry(
+            placeholder_text="Filter tracks",
+            margin_start=10,
+            margin_end=10,
+            margin_bottom=8,
+        )
+        self.search.connect(
+            "search-changed", lambda *_: self.listbox.invalidate_filter()
+        )
         self.listbox = Gtk.ListBox()
         self.listbox.add_css_class("navigation-sidebar")
         self.listbox.set_filter_func(self.filter_row)
         self.listbox.connect("row-activated", self.on_row_activated)
-        self.scroller = Gtk.ScrolledWindow(vexpand=True, child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.scroller = Gtk.ScrolledWindow(
+            vexpand=True, child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER
+        )
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         for w in (self.folder_lbl, self.count_lbl, self.search, self.scroller):
             side.append(w)
 
-        split = Adw.OverlaySplitView(content=self.stack, sidebar=side, sidebar_position=Gtk.PackType.END,
-                                     min_sidebar_width=300, max_sidebar_width=380, sidebar_width_fraction=0.3)
-        split.bind_property("show-sidebar", self.sidebar_toggle, "active",
-                            GObject_BIDIR())
+        split = Adw.OverlaySplitView(
+            content=self.stack,
+            sidebar=side,
+            sidebar_position=Gtk.PackType.END,
+            min_sidebar_width=300,
+            max_sidebar_width=380,
+            sidebar_width_fraction=0.3,
+        )
+        split.bind_property(
+            "show-sidebar", self.sidebar_toggle, "active", GObject_BIDIR()
+        )
         tv = Adw.ToolbarView(content=split)
         tv.add_top_bar(header)
         tv.set_top_bar_style(Adw.ToolbarStyle.FLAT)
@@ -511,13 +621,21 @@ class CadenceWindow(Adw.ApplicationWindow):
         if autoplay:
             self.play_index(0)
         else:
-            self.index = self.restore_index if 0 <= getattr(self, "restore_index", 0) < len(tracks) else 0
+            self.index = (
+                self.restore_index
+                if 0 <= getattr(self, "restore_index", 0) < len(tracks)
+                else 0
+            )
             self.show_track(self.index)
 
     def make_row(self, i, t):
-        row = Adw.ActionRow(title=GLib.markup_escape_text(t.title),
-                            subtitle=GLib.markup_escape_text(" · ".join(x for x in (t.artist, t.album) if x)),
-                            activatable=True)
+        row = Adw.ActionRow(
+            title=GLib.markup_escape_text(t.title),
+            subtitle=GLib.markup_escape_text(
+                " · ".join(x for x in (t.artist, t.album) if x)
+            ),
+            activatable=True,
+        )
         row.set_title_lines(1)
         row.set_subtitle_lines(1)
         stack = Gtk.Stack(width_request=24)
@@ -581,8 +699,11 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.update_play_icon()
 
     def update_play_icon(self):
-        self.play_btn.set_icon_name("media-playback-pause-symbolic" if self.playing
-                                    else "media-playback-start-symbolic")
+        self.play_btn.set_icon_name(
+            "media-playback-pause-symbolic"
+            if self.playing
+            else "media-playback-start-symbolic"
+        )
         self.mp("PlaybackStatus")
 
     def go_next(self):
@@ -600,7 +721,9 @@ class CadenceWindow(Adw.ApplicationWindow):
             return
         ok, pos = self.pb.query_position(Gst.Format.TIME)
         if self.started and ok and pos > 3 * Gst.SECOND:
-            self.pb.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
+            self.pb.seek_simple(
+                Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0
+            )
             return
         if self.history:
             self.play_index(self.history.pop())
@@ -613,7 +736,9 @@ class CadenceWindow(Adw.ApplicationWindow):
     def set_repeat(self, n):
         self.repeat = n
         self.repeat_btn.set_icon_name(self.REPEAT_ICONS[self.repeat])
-        self.repeat_btn.set_tooltip_text(["Repeat: off", "Repeat: all", "Repeat: one"][self.repeat])
+        self.repeat_btn.set_tooltip_text(
+            ["Repeat: off", "Repeat: all", "Repeat: one"][self.repeat]
+        )
         self.mp("LoopStatus")
 
     def on_seek(self, _s, _st, value):
@@ -666,7 +791,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         GLib.idle_add(self.scroll_to, row)
         pix = load_cover(t.path)
         self.art_path = self.save_art(pix, t) if pix else None
-        self.mp("Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek")
+        self.mp(
+            "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"
+        )
         if pix:
             self.cover.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
             self.cover_icon.set_visible(False)
@@ -688,8 +815,10 @@ class CadenceWindow(Adw.ApplicationWindow):
         if r is None:
             css = ".tinted { background: none; }"
         else:
-            css = (f".tinted {{ background: linear-gradient(160deg, rgba({r},{g},{b},.45), "
-                   f"@window_bg_color 78%); }}")
+            css = (
+                f".tinted {{ background: linear-gradient(160deg, rgba({r},{g},{b},.45), "
+                f"@window_bg_color 78%); }}"
+            )
         self.tint.load_from_string(css)
 
     def tick(self):
@@ -721,8 +850,11 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     def seek_to(self, sec):
         if self.started:
-            self.pb.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
-                                int(max(0, sec) * Gst.SECOND))
+            self.pb.seek_simple(
+                Gst.Format.TIME,
+                Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                int(max(0, sec) * Gst.SECOND),
+            )
             if self.mpris:
                 self.mpris.seeked(sec)
 
@@ -742,7 +874,9 @@ class CadenceWindow(Adw.ApplicationWindow):
                 w, h = pix.get_width(), pix.get_height()
                 if max(w, h) > 600:
                     k = 600 / max(w, h)
-                    pix = pix.scale_simple(int(w * k), int(h * k), GdkPixbuf.InterpType.BILINEAR)
+                    pix = pix.scale_simple(
+                        int(w * k), int(h * k), GdkPixbuf.InterpType.BILINEAR
+                    )
                 pix.savev(p, "png", [], [])
             return p
         except (OSError, GLib.Error):
@@ -760,7 +894,11 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.repeat = (s.get("repeat", 0) - 1) % 3
         self.on_repeat(None)
         self.restore_index = s.get("index", 0)
-        folder = (sys.argv[1] if len(sys.argv) > 1 and os.path.isdir(sys.argv[1]) else s.get("folder"))
+        folder = (
+            sys.argv[1]
+            if len(sys.argv) > 1 and os.path.isdir(sys.argv[1])
+            else s.get("folder")
+        )
         if folder and os.path.isdir(folder):
             self.open_folder(folder, autoplay=len(sys.argv) > 1)
 
@@ -768,17 +906,28 @@ class CadenceWindow(Adw.ApplicationWindow):
         try:
             os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
             with open(CONFIG, "w") as f:
-                json.dump({"folder": self.folder, "volume": self.vol.get_value(), "index": self.index or 0,
-                           "shuffle": self.shuffle_btn.get_active(), "repeat": self.repeat}, f)
+                json.dump(
+                    {
+                        "folder": self.folder,
+                        "volume": self.vol.get_value(),
+                        "index": self.index or 0,
+                        "shuffle": self.shuffle_btn.get_active(),
+                        "repeat": self.repeat,
+                    },
+                    f,
+                )
         except OSError:
             pass
         self.pb.set_state(Gst.State.NULL)
-        shutil.rmtree(os.path.join(GLib.get_user_cache_dir(), "cadence"), ignore_errors=True)
+        shutil.rmtree(
+            os.path.join(GLib.get_user_cache_dir(), "cadence"), ignore_errors=True
+        )
         return False
 
 
 def GObject_BIDIR():
     from gi.repository import GObject
+
     return GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE
 
 
