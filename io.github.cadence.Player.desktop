@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cadence
+Comment=Gapless folder-based music player
+Exec=python3 %h/.local/bin/cadence %U
+Icon=multimedia-audio-player
+Terminal=false
+Categories=AudioVideo;Audio;Player;GTK;
+StartupWMClass=io.github.cadence.Player
