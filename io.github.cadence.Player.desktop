@@ -2,7 +2,7 @@
 Type=Application
 Name=Cadence
 Comment=Gapless folder-based music player
-Exec=python3 %h/.local/bin/cadence %U
+Exec=cadence %U
 Icon=multimedia-audio-player
 Terminal=false
 Categories=AudioVideo;Audio;Player;GTK;
