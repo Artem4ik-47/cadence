@@ -2,8 +2,9 @@
 Type=Application
 Name=Cadence
 Comment=Gapless folder-based music player
-Exec=cadence %U
+Exec=cadence %F
 Icon=io.github.cadence.Player
 Terminal=false
 Categories=AudioVideo;Audio;Player;GTK;
+MimeType=inode/directory;
 StartupWMClass=io.github.cadence.Player

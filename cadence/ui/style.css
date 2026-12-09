@@ -1,0 +1,13 @@
+.cover-frame { border-radius: 20px; box-shadow: 0 16px 40px rgba(0,0,0,.40); background: alpha(currentColor, .08); }
+.play-btn { min-width: 68px; min-height: 68px; }
+.time { font-feature-settings: "tnum"; font-size: 0.85em; opacity: .7; }
+.track-title { font-size: 1.9em; font-weight: 800; }
+.now-icon { color: @accent_color; }
+.row-art { border-radius: 6px; background: alpha(currentColor, .08); }
+.seek trough { min-height: 6px; border-radius: 3px; }
+.seek highlight { border-radius: 3px; }
+/* Let the cover-tinted gradient behind the window show through the playlist. */
+.tinted .sidebar-pane, .tinted .navigation-sidebar { background: none; }
+/* When the window is narrow the playlist floats over the player, so it needs
+   an opaque base (set_tint layers the cover gradient on top of it). */
+.tinted.collapsed .sidebar-pane { background-color: @window_bg_color; }

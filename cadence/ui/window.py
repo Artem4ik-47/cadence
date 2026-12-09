@@ -1,435 +1,26 @@
-#!/usr/bin/env python3
-"""Cadence: a gapless, folder-based music player for GNOME (GTK4 + libadwaita + GStreamer)."""
+"""Main window: layout, actions and playback glue."""
 
-import base64
-import binascii
-import hashlib
-import json
 import os
 import random
-import re
 import shutil
 import sys
 import threading
+from pathlib import Path
 
-import gi
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Graphene, Gst, Gtk
 
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-gi.require_version("Gst", "1.0")
-gi.require_version("GdkPixbuf", "2.0")
-gi.require_version("Graphene", "1.0")
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Graphene, Gst, Gtk  # noqa: E402
+from ..artwork import dominant_color, load_cover, load_thumb, save_art
+from ..config import ART_PX, CACHE_DIR
+from ..library import scan_folder
+from ..mpris import Mpris
+from ..state import load_state, save_state
 
-import mutagen  # noqa: E402
-from mutagen.flac import Picture  # noqa: E402
-
-APP_ID = "io.github.cadence.Player"
-AUDIO_EXT = {
-    ".mp3",
-    ".flac",
-    ".ogg",
-    ".oga",
-    ".opus",
-    ".m4a",
-    ".aac",
-    ".wav",
-    ".wma",
-    ".aiff",
-    ".ape",
-}
-COVER_NAMES = {"cover", "folder", "front", "album", "artwork"}
-IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
-ART_PX = 88  # thumbnail size in the playlist (shown at 44px, doubled for HiDPI)
-CONFIG = os.path.join(GLib.get_user_config_dir(), "cadence", "state.json")
-
-BASE_CSS = """
-.cover-frame { border-radius: 20px; box-shadow: 0 16px 40px rgba(0,0,0,.40); background: alpha(currentColor, .08); }
-.play-btn { min-width: 68px; min-height: 68px; }
-.time { font-feature-settings: "tnum"; font-size: 0.85em; opacity: .7; }
-.track-title { font-size: 1.9em; font-weight: 800; }
-.now-icon { color: @accent_color; }
-.row-art { border-radius: 6px; background: alpha(currentColor, .08); }
-.seek trough { min-height: 6px; border-radius: 3px; }
-.seek highlight { border-radius: 3px; }
-/* Let the cover-tinted gradient behind the window show through the playlist. */
-.tinted .sidebar-pane, .tinted .navigation-sidebar { background: none; }
-/* When the window is narrow the playlist floats over the player, so it needs
-   an opaque base (set_tint layers the cover gradient on top of it). */
-.tinted.collapsed .sidebar-pane { background-color: @window_bg_color; }
-"""
+CSS_PATH = Path(__file__).with_name("style.css")
 
 
 def fmt(sec):
     sec = max(0, int(sec))
     return f"{sec // 60}:{sec % 60:02d}"
-
-
-def natural(s):
-    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", s)]
-
-
-class Track:
-    def __init__(self, path):
-        self.path = path
-        self.uri = GLib.filename_to_uri(path, None)
-        self.title = os.path.splitext(os.path.basename(path))[0]
-        self.artist = ""
-        self.album = ""
-        self.length = 0.0
-        self.number = 9999
-        self.disc = 1
-
-
-def read_track(path):
-    t = Track(path)
-    try:
-        f = mutagen.File(path, easy=True)
-        if f is not None:
-            t.length = float(getattr(f.info, "length", 0) or 0)
-            tags = f.tags or {}
-
-            def first(key):
-                v = tags.get(key)
-                return str(v[0]) if v else ""
-
-            t.title = first("title") or t.title
-            t.artist = first("artist")
-            t.album = first("album")
-            m = re.match(r"\d+", first("tracknumber"))
-            if m:
-                t.number = int(m.group())
-            m = re.match(r"\d+", first("discnumber"))
-            if m:
-                t.disc = int(m.group())
-    except Exception:
-        pass
-    return t
-
-
-def scan_folder(root):
-    tracks = []
-    for dirpath, _dirs, files in os.walk(root):
-        for fn in files:
-            if os.path.splitext(fn)[1].lower() in AUDIO_EXT:
-                tracks.append(read_track(os.path.join(dirpath, fn)))
-    tracks.sort(
-        key=lambda t: (
-            natural(os.path.dirname(t.path)),
-            t.disc,
-            t.number,
-            natural(os.path.basename(t.path)),
-        )
-    )
-    return tracks
-
-
-def ogg_cover(tags):
-    """Embedded art in Ogg Opus/Vorbis lives in Vorbis comments, not in .pictures.
-
-    The standard is METADATA_BLOCK_PICTURE (a base64-encoded FLAC picture block);
-    some older taggers wrote a raw base64 image to COVERART instead.
-    """
-    best = None
-    for b64 in tags.get("metadata_block_picture") or []:
-        try:
-            pic = Picture(base64.b64decode(b64))
-        except (binascii.Error, ValueError, mutagen.MutagenError):
-            continue
-        if pic.type == 3:  # front cover wins
-            return pic.data
-        best = best or pic.data
-    if best:
-        return best
-    for b64 in tags.get("coverart") or []:
-        try:
-            return base64.b64decode(b64)
-        except (binascii.Error, ValueError):
-            continue
-    return None
-
-
-def embedded_cover(path):
-    """Raw bytes of the art embedded in an audio file, or None."""
-    data = None
-    try:
-        f = mutagen.File(path)
-        if f is not None:
-            if getattr(f, "pictures", None):
-                data = f.pictures[0].data
-            elif (
-                f.tags
-                and hasattr(f.tags, "get")
-                and (f.tags.get("metadata_block_picture") or f.tags.get("coverart"))
-            ):
-                data = ogg_cover(f.tags)
-            elif f.tags:
-                for k in f.tags.keys():
-                    if str(k).startswith("APIC"):
-                        data = f.tags[k].data
-                        break
-                if data is None and "covr" in f.tags:
-                    data = bytes(f.tags["covr"][0])
-    except Exception:
-        pass
-    return data
-
-
-def decode_pixbuf(data):
-    try:
-        loader = GdkPixbuf.PixbufLoader()
-        loader.write(data)
-        loader.close()
-        return loader.get_pixbuf()
-    except GLib.Error:
-        return None
-
-
-def folder_cover_path(path):
-    folder = os.path.dirname(path)
-    try:
-        for fn in os.listdir(folder):
-            stem, ext = os.path.splitext(fn.lower())
-            if stem in COVER_NAMES and ext in IMAGE_EXT:
-                return os.path.join(folder, fn)
-    except OSError:
-        pass
-    return None
-
-
-def load_cover(path):
-    """Return a GdkPixbuf for embedded art, or folder art, or None."""
-    data = embedded_cover(path)
-    if data:
-        pb = decode_pixbuf(data)
-        if pb:
-            return pb
-    fp = folder_cover_path(path)
-    if fp:
-        try:
-            return GdkPixbuf.Pixbuf.new_from_file(fp)
-        except GLib.Error:
-            pass
-    return None
-
-
-def square_thumb(pb, size):
-    w, h = pb.get_width(), pb.get_height()
-    s = min(w, h)
-    if s <= 0:
-        return None
-    sub = pb.new_subpixbuf((w - s) // 2, (h - s) // 2, s, s)
-    return sub.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
-
-
-def load_thumb(path, size, cache):
-    """Small square cover for the playlist. `cache` (owned by one worker thread)
-    makes an album's shared art get decoded once instead of once per track."""
-    data = embedded_cover(path)
-    if data:
-        key = hashlib.md5(data).hexdigest()
-        if key in cache:
-            return cache[key]
-        pb = decode_pixbuf(data)
-        if pb:
-            cache[key] = square_thumb(pb, size)
-            return cache[key]
-    fp = folder_cover_path(path)
-    if fp:
-        if fp in cache:
-            return cache[fp]
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file(fp)
-        except GLib.Error:
-            pb = None
-        cache[fp] = square_thumb(pb, size) if pb else None
-        return cache[fp]
-    return None
-
-
-MPRIS_XML = """
-<node>
- <interface name="org.mpris.MediaPlayer2">
-  <method name="Raise"/>
-  <method name="Quit"/>
-  <property name="CanQuit" type="b" access="read"/>
-  <property name="CanRaise" type="b" access="read"/>
-  <property name="HasTrackList" type="b" access="read"/>
-  <property name="Identity" type="s" access="read"/>
-  <property name="DesktopEntry" type="s" access="read"/>
-  <property name="SupportedUriSchemes" type="as" access="read"/>
-  <property name="SupportedMimeTypes" type="as" access="read"/>
- </interface>
- <interface name="org.mpris.MediaPlayer2.Player">
-  <method name="Next"/>
-  <method name="Previous"/>
-  <method name="Pause"/>
-  <method name="PlayPause"/>
-  <method name="Stop"/>
-  <method name="Play"/>
-  <method name="Seek"><arg direction="in" name="Offset" type="x"/></method>
-  <method name="SetPosition"><arg direction="in" name="TrackId" type="o"/><arg direction="in" name="Position" type="x"/></method>
-  <method name="OpenUri"><arg direction="in" name="Uri" type="s"/></method>
-  <signal name="Seeked"><arg name="Position" type="x"/></signal>
-  <property name="PlaybackStatus" type="s" access="read"/>
-  <property name="LoopStatus" type="s" access="readwrite"/>
-  <property name="Rate" type="d" access="read"/>
-  <property name="Shuffle" type="b" access="readwrite"/>
-  <property name="Metadata" type="a{sv}" access="read"/>
-  <property name="Volume" type="d" access="readwrite"/>
-  <property name="Position" type="x" access="read"/>
-  <property name="MinimumRate" type="d" access="read"/>
-  <property name="MaximumRate" type="d" access="read"/>
-  <property name="CanGoNext" type="b" access="read"/>
-  <property name="CanGoPrevious" type="b" access="read"/>
-  <property name="CanPlay" type="b" access="read"/>
-  <property name="CanPause" type="b" access="read"/>
-  <property name="CanSeek" type="b" access="read"/>
-  <property name="CanControl" type="b" access="read"/>
- </interface>
-</node>
-"""
-V = GLib.Variant
-
-
-class Mpris:
-    """Exposes the player on the session bus so Noctalia, playerctl, media keys etc. can control it."""
-
-    ROOT = "org.mpris.MediaPlayer2"
-    PLAYER = "org.mpris.MediaPlayer2.Player"
-    PATH = "/org/mpris/MediaPlayer2"
-
-    def __init__(self, win):
-        self.win = win
-        self.conn = None
-        self.node = Gio.DBusNodeInfo.new_for_xml(MPRIS_XML)
-        Gio.bus_own_name(
-            Gio.BusType.SESSION,
-            "org.mpris.MediaPlayer2.cadence",
-            Gio.BusNameOwnerFlags.NONE,
-            self.on_bus,
-            None,
-            None,
-        )
-
-    def on_bus(self, conn, _name):
-        self.conn = conn
-        for iface in self.node.interfaces:
-            conn.register_object(
-                self.PATH, iface, self.on_call, self.on_get, self.on_set
-            )
-
-    def metadata(self):
-        w = self.win
-        if w.index is None or not w.tracks:
-            return {}
-        t = w.tracks[w.index]
-        m = {
-            "mpris:trackid": V("o", f"/org/cadence/track/{w.index}"),
-            "mpris:length": V("x", int((w.duration or t.length) * 1e6)),
-            "xesam:title": V("s", t.title),
-            "xesam:album": V("s", t.album),
-            "xesam:artist": V("as", [t.artist] if t.artist else []),
-            "xesam:url": V("s", t.uri),
-        }
-        if w.art_path:
-            m["mpris:artUrl"] = V("s", GLib.filename_to_uri(w.art_path, None))
-        return m
-
-    def props(self, iface):
-        w = self.win
-        if iface == self.ROOT:
-            return {
-                "CanQuit": V("b", True),
-                "CanRaise": V("b", True),
-                "HasTrackList": V("b", False),
-                "Identity": V("s", "Cadence"),
-                "DesktopEntry": V("s", APP_ID),
-                "SupportedUriSchemes": V("as", ["file"]),
-                "SupportedMimeTypes": V("as", []),
-            }
-        has = bool(w.tracks)
-        status = "Stopped" if not w.started else ("Playing" if w.playing else "Paused")
-        return {
-            "PlaybackStatus": V("s", status),
-            "LoopStatus": V("s", ["None", "Playlist", "Track"][w.repeat]),
-            "Rate": V("d", 1.0),
-            "MinimumRate": V("d", 1.0),
-            "MaximumRate": V("d", 1.0),
-            "Shuffle": V("b", w.shuffle_btn.get_active()),
-            "Metadata": V("a{sv}", self.metadata()),
-            "Volume": V("d", w.volume),
-            "Position": V("x", int(w.position() * 1e6)),
-            "CanGoNext": V("b", has),
-            "CanGoPrevious": V("b", has),
-            "CanPlay": V("b", has),
-            "CanPause": V("b", has),
-            "CanSeek": V("b", has),
-            "CanControl": V("b", True),
-        }
-
-    def on_get(self, _c, _sender, _path, iface, prop):
-        return self.props(iface).get(prop)
-
-    def on_set(self, _c, _sender, _path, iface, prop, value):
-        w, v = self.win, value.unpack()
-        if iface != self.PLAYER:
-            return False
-        if prop == "LoopStatus":
-            w.set_repeat({"None": 0, "Playlist": 1, "Track": 2}.get(v, 0))
-        elif prop == "Shuffle":
-            w.shuffle_btn.set_active(v)
-        elif prop == "Volume":
-            w.set_volume(v)
-        else:
-            return False
-        return True
-
-    def on_call(self, _c, _sender, _path, iface, method, params, invocation):
-        w, args = self.win, params.unpack()
-        if iface == self.ROOT:
-            if method == "Raise":
-                w.present()
-            elif method == "Quit":
-                w.quit_app()
-        elif method == "Next":
-            w.go_next()
-        elif method == "Previous":
-            w.go_prev()
-        elif method == "Play":
-            if not w.playing:
-                w.toggle_play()
-        elif method == "Pause":
-            if w.playing:
-                w.toggle_play()
-        elif method == "PlayPause":
-            w.toggle_play()
-        elif method == "Stop":
-            w.stop()
-        elif method == "Seek":
-            w.seek_to(w.position() + args[0] / 1e6)
-        elif method == "SetPosition":
-            w.seek_to(args[1] / 1e6)
-        invocation.return_value(None)
-
-    def changed(self, *names):
-        if not self.conn:
-            return
-        allp = self.props(self.PLAYER)
-        d = {n: allp[n] for n in names if n in allp}
-        self.conn.emit_signal(
-            None,
-            self.PATH,
-            "org.freedesktop.DBus.Properties",
-            "PropertiesChanged",
-            V("(sa{sv}as)", (self.PLAYER, d, [])),
-        )
-
-    def seeked(self, sec):
-        if self.conn:
-            self.conn.emit_signal(
-                None, self.PATH, self.PLAYER, "Seeked", V("(x)", (int(sec * 1e6),))
-            )
 
 
 class CadenceWindow(Adw.ApplicationWindow):
@@ -471,7 +62,7 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         self.tint = Gtk.CssProvider()
         base = Gtk.CssProvider()
-        base.load_from_string(BASE_CSS)
+        base.load_from_path(str(CSS_PATH))
         display = Gdk.Display.get_default()
         Gtk.StyleContext.add_provider_for_display(
             display, base, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
@@ -666,7 +257,10 @@ class CadenceWindow(Adw.ApplicationWindow):
             sidebar_width_fraction=0.3,
         )
         split.bind_property(
-            "show-sidebar", self.sidebar_toggle, "active", GObject_BIDIR()
+            "show-sidebar",
+            self.sidebar_toggle,
+            "active",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
         )
         tv = Adw.ToolbarView(content=split)
         tv.add_top_bar(header)
@@ -1163,15 +757,14 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.listbox.select_row(row)
         GLib.idle_add(self.scroll_to, row)
         pix = load_cover(t.path)
-        self.art_path = self.save_art(pix, t) if pix else None
+        self.art_path = save_art(pix, t.path) if pix else None
         self.mp(
             "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"
         )
         if pix:
             self.cover.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
             self.cover_icon.set_visible(False)
-            px = pix.scale_simple(1, 1, GdkPixbuf.InterpType.BILINEAR).get_pixels()
-            self.set_tint(px[0], px[1], px[2])
+            self.set_tint(*dominant_color(pix))
         else:
             self.cover.set_paintable(None)
             self.cover_icon.set_visible(True)
@@ -1243,59 +836,30 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.scale.set_value(0)
         self.update_play_icon()
 
-    def save_art(self, pix, t):
-        """Write cover to the cache so the shell can load it via mpris:artUrl."""
-        d = os.path.join(GLib.get_user_cache_dir(), "cadence")
-        p = os.path.join(d, hashlib.md5(t.path.encode()).hexdigest() + ".png")
-        try:
-            os.makedirs(d, exist_ok=True)
-            if not os.path.exists(p):
-                w, h = pix.get_width(), pix.get_height()
-                if max(w, h) > 600:
-                    k = 600 / max(w, h)
-                    pix = pix.scale_simple(
-                        int(w * k), int(h * k), GdkPixbuf.InterpType.BILINEAR
-                    )
-                pix.savev(p, "png", [], [])
-            return p
-        except (OSError, GLib.Error):
-            return None
-
     # ---------- Persistence ----------
     def load_state(self):
-        try:
-            with open(CONFIG) as f:
-                s = json.load(f)
-        except (OSError, ValueError):
-            s = {}
+        s = load_state()
         self.set_volume(1.0)
-        self.shuffle_btn.set_active(s.get("shuffle", False))
-        self.repeat = (s.get("repeat", 0) - 1) % 3
-        self.on_repeat(None)
-        self.restore_index = s.get("index", 0)
+        self.shuffle_btn.set_active(s["shuffle"])
+        self.set_repeat(s["repeat"])
+        self.restore_index = s["index"]
         folder = (
             sys.argv[1]
             if len(sys.argv) > 1 and os.path.isdir(sys.argv[1])
-            else s.get("folder")
+            else s["folder"]
         )
         if folder and os.path.isdir(folder):
             self.open_folder(folder, autoplay=len(sys.argv) > 1)
 
     def save_state(self):
-        try:
-            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-            with open(CONFIG, "w") as f:
-                json.dump(
-                    {
-                        "folder": self.folder,
-                        "index": self.index or 0,
-                        "shuffle": self.shuffle_btn.get_active(),
-                        "repeat": self.repeat,
-                    },
-                    f,
-                )
-        except OSError:
-            pass
+        save_state(
+            {
+                "folder": self.folder,
+                "index": self.index or 0,
+                "shuffle": self.shuffle_btn.get_active(),
+                "repeat": self.repeat,
+            }
+        )
 
     def shutdown(self):
         if self.shut_down:
@@ -1303,31 +867,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.shut_down = True
         self.save_state()
         self.pb.set_state(Gst.State.NULL)
-        shutil.rmtree(
-            os.path.join(GLib.get_user_cache_dir(), "cadence"), ignore_errors=True
-        )
+        shutil.rmtree(CACHE_DIR, ignore_errors=True)
 
     def on_close(self, *_):
         """Window X button: same as Ctrl+W, hide and keep playing (Ctrl+Q quits)."""
         self.hide_window()
         return True
-
-
-def GObject_BIDIR():
-    from gi.repository import GObject
-
-    return GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE
-
-
-class CadenceApp(Adw.Application):
-    def __init__(self):
-        super().__init__(application_id=APP_ID)
-
-    def do_activate(self):
-        wins = self.get_windows()
-        win = wins[0] if wins else CadenceWindow(self)
-        win.present()
-
-
-if __name__ == "__main__":
-    sys.exit(CadenceApp().run([sys.argv[0]]))
