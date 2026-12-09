@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Cadence: a gapless, folder-based music player for GNOME (GTK4 + libadwaita + GStreamer)."""
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -20,6 +22,7 @@ gi.require_version("Graphene", "1.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Graphene, Gst, Gtk  # noqa: E402
 
 import mutagen  # noqa: E402
+from mutagen.flac import Picture  # noqa: E402
 
 APP_ID = "io.github.cadence.Player"
 AUDIO_EXT = {
@@ -114,6 +117,31 @@ def scan_folder(root):
     return tracks
 
 
+def ogg_cover(tags):
+    """Embedded art in Ogg Opus/Vorbis lives in Vorbis comments, not in .pictures.
+
+    The standard is METADATA_BLOCK_PICTURE (a base64-encoded FLAC picture block);
+    some older taggers wrote a raw base64 image to COVERART instead.
+    """
+    best = None
+    for b64 in tags.get("metadata_block_picture") or []:
+        try:
+            pic = Picture(base64.b64decode(b64))
+        except (binascii.Error, ValueError, mutagen.MutagenError):
+            continue
+        if pic.type == 3:  # front cover wins
+            return pic.data
+        best = best or pic.data
+    if best:
+        return best
+    for b64 in tags.get("coverart") or []:
+        try:
+            return base64.b64decode(b64)
+        except (binascii.Error, ValueError):
+            continue
+    return None
+
+
 def load_cover(path):
     """Return a GdkPixbuf for embedded art, or folder art, or None."""
     data = None
@@ -122,6 +150,12 @@ def load_cover(path):
         if f is not None:
             if getattr(f, "pictures", None):
                 data = f.pictures[0].data
+            elif (
+                f.tags
+                and hasattr(f.tags, "get")
+                and (f.tags.get("metadata_block_picture") or f.tags.get("coverart"))
+            ):
+                data = ogg_cover(f.tags)
             elif f.tags:
                 for k in f.tags.keys():
                     if str(k).startswith("APIC"):
@@ -296,7 +330,7 @@ class Mpris:
             if method == "Raise":
                 w.present()
             elif method == "Quit":
-                w.close()
+                w.quit_app()
         elif method == "Next":
             w.go_next()
         elif method == "Previous":
@@ -358,6 +392,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.repeat = 0  # 0 off, 1 all, 2 one
         self.duration = 0.0
         self.folder = None
+        self.shut_down = False
 
         Gst.init(None)
         self.pb = Gst.ElementFactory.make("playbin3", "player")
@@ -574,6 +609,22 @@ class CadenceWindow(Adw.ApplicationWindow):
         act("prev", self.go_prev, ["<Alt>Left"])
         act("open", self.choose_folder, ["<Primary>o"])
         act("find", lambda: self.search.grab_focus(), ["<Primary>f"])
+        act("hide", self.hide_window, ["<Primary>w"])
+        act("quit", self.quit_app, ["<Primary>q"])
+
+    def hide_window(self):
+        """Ctrl+W: hide the window but keep the app (and playback) running.
+
+        The hidden window still belongs to the application, so GTK keeps the
+        process alive; MPRIS Raise or launching Cadence again brings it back.
+        """
+        self.save_state()
+        self.set_visible(False)
+
+    def quit_app(self):
+        """Ctrl+Q: save state, stop playback and exit."""
+        self.shutdown()
+        self.get_application().quit()
 
     # ---------- Library ----------
     def choose_folder(self):
@@ -902,7 +953,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         if folder and os.path.isdir(folder):
             self.open_folder(folder, autoplay=len(sys.argv) > 1)
 
-    def on_close(self, *_):
+    def save_state(self):
         try:
             os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
             with open(CONFIG, "w") as f:
@@ -918,11 +969,21 @@ class CadenceWindow(Adw.ApplicationWindow):
                 )
         except OSError:
             pass
+
+    def shutdown(self):
+        if self.shut_down:
+            return
+        self.shut_down = True
+        self.save_state()
         self.pb.set_state(Gst.State.NULL)
         shutil.rmtree(
             os.path.join(GLib.get_user_cache_dir(), "cadence"), ignore_errors=True
         )
-        return False
+
+    def on_close(self, *_):
+        """Window X button: same as Ctrl+W, hide and keep playing (Ctrl+Q quits)."""
+        self.hide_window()
+        return True
 
 
 def GObject_BIDIR():
@@ -936,7 +997,8 @@ class CadenceApp(Adw.Application):
         super().__init__(application_id=APP_ID)
 
     def do_activate(self):
-        win = self.props.active_window or CadenceWindow(self)
+        wins = self.get_windows()
+        win = wins[0] if wins else CadenceWindow(self)
         win.present()
 
 
