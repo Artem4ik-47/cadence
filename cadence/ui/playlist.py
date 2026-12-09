@@ -4,7 +4,7 @@ import os
 import queue
 import threading
 
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Gdk, Gio, GLib, GObject, Graphene, Gtk, Pango
 
 from ..artwork import load_thumb, texture_from_pixbuf
 from ..config import ART_PX
@@ -73,8 +73,10 @@ class Playlist(Gtk.Box):
         self.listview.add_css_class("navigation-sidebar")
         self.listview.connect("activate", self.on_activate)
 
-        # Right-click menu (actions live on the window). One popover, re-parented
-        # to whichever row was clicked.
+        # Right-click menu (the actions live on the window). One popover that stays
+        # parented to the list view: its "win.*" actions are looked up through its
+        # parent chain when an item is clicked, which happens after it has closed, so
+        # it must never be detached on close.
         menu = Gio.Menu()
         sec = Gio.Menu()
         sec.append("Move to Trash", "win.ctx-trash")
@@ -85,7 +87,8 @@ class Playlist(Gtk.Box):
         self.ctx_popover = Gtk.PopoverMenu.new_from_model(menu)
         self.ctx_popover.set_has_arrow(False)
         self.ctx_popover.set_halign(Gtk.Align.START)
-        self.ctx_popover.connect("closed", lambda p: p.unparent())
+        self.ctx_popover.set_parent(self.listview)
+        self.listview.connect("destroy", lambda *_: self.ctx_popover.unparent())
 
         self.scroller = Gtk.ScrolledWindow(
             vexpand=True, child=self.listview, hscrollbar_policy=Gtk.PolicyType.NEVER
@@ -278,11 +281,11 @@ class Playlist(Gtk.Box):
     # ----- context menu -----
     def on_context(self, row, x, y):
         self.ctx_track = row.item.track
-        if self.ctx_popover.get_parent() is not None:
-            self.ctx_popover.unparent()
-        self.ctx_popover.set_parent(row)
+        ok, pt = row.compute_point(self.listview, Graphene.Point().init(x, y))
+        if not ok:
+            return
         rect = Gdk.Rectangle()
-        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        rect.x, rect.y, rect.width, rect.height = int(pt.x), int(pt.y), 1, 1
         self.ctx_popover.set_pointing_to(rect)
         self.ctx_popover.popup()
 
