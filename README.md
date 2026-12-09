@@ -63,3 +63,7 @@ Data flow: the UI calls `Player`; `Player` changes `PlayQueue` and emits signals
 
 Cache locations: `~/.cache/cadence/tags.sqlite` (parsed tags; safe to delete, rebuilt on the
 next scan) and `~/.cache/cadence/art/` (cover copies for MPRIS, cleared on quit).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
