@@ -8,7 +8,7 @@ from pathlib import Path
 
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 
-from ..artwork import dominant_color, load_cover, save_art
+from ..artwork import cover_texture, dominant_color, load_cover, save_art
 from ..config import CACHE_DIR
 from ..library import scan_folder
 from ..mpris import Mpris
@@ -17,6 +17,7 @@ from ..state import load_state, save_state
 from . import dialogs
 from .now_playing import NowPlaying
 from .playlist import Playlist
+from .tint import TintBin
 
 CSS_PATH = Path(__file__).with_name("style.css")
 
@@ -37,15 +38,10 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.cover_queue = queue.LifoQueue()  # newest request is served first
         threading.Thread(target=self.cover_worker, daemon=True).start()
 
-        self.tint = Gtk.CssProvider()
-        base = Gtk.CssProvider()
-        base.load_from_path(str(CSS_PATH))
-        display = Gdk.Display.get_default()
+        css = Gtk.CssProvider()
+        css.load_from_path(str(CSS_PATH))
         Gtk.StyleContext.add_provider_for_display(
-            display, base, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
-        Gtk.StyleContext.add_provider_for_display(
-            display, self.tint, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
 
         self.build_ui()
@@ -73,6 +69,11 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.now_playing.connect("toggle-requested", lambda *_: self.toggle_play())
         self.playlist = Playlist()
         self.playlist.connect("activated", lambda _p, i: self.player.play_index(i))
+        # Tint layers: one behind the whole window, and one on the sidebar that only
+        # draws when the sidebar floats over the player (its own opaque base then).
+        self.window_tint = TintBin()
+        self.sidebar_tint = TintBin(child=self.playlist)
+        self.sidebar_tint.set_enabled(False)
 
         self.empty = Adw.StatusPage(
             icon_name="folder-music-symbolic",
@@ -91,7 +92,7 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         split = Adw.OverlaySplitView(
             content=self.stack,
-            sidebar=self.playlist,
+            sidebar=self.sidebar_tint,
             sidebar_position=Gtk.PackType.END,
             min_sidebar_width=300,
             max_sidebar_width=380,
@@ -109,14 +110,17 @@ class CadenceWindow(Adw.ApplicationWindow):
         tv.add_css_class("tinted")
 
         def on_collapsed(*_):
-            if split.get_collapsed():
+            collapsed = split.get_collapsed()
+            self.sidebar_tint.set_enabled(collapsed)
+            if collapsed:
                 tv.add_css_class("collapsed")
             else:
                 tv.remove_css_class("collapsed")
 
         split.connect("notify::collapsed", on_collapsed)
         on_collapsed()
-        self.toasts = Adw.ToastOverlay(child=tv)
+        self.window_tint.set_child(tv)
+        self.toasts = Adw.ToastOverlay(child=self.window_tint)
         self.set_content(self.toasts)
 
     def add_actions(self):
@@ -300,6 +304,7 @@ class CadenceWindow(Adw.ApplicationWindow):
             self.art_path = None
             self.set_title("Cadence")
             self.set_tint(None)
+            self.now_playing.set_cover(None)
             self.empty.set_description("No audio files left in that folder.")
             self.stack.set_visible_child_name("empty")
             self.mp(
@@ -342,32 +347,25 @@ class CadenceWindow(Adw.ApplicationWindow):
                 pix = load_cover(path)
                 art = save_art(pix, path) if pix else None
                 color = dominant_color(pix) if pix else None
+                texture = cover_texture(pix) if pix else None
             except Exception:
-                pix = art = color = None
-            GLib.idle_add(self.cover_ready, gen, pix, art, color)
+                texture = art = color = None
+            GLib.idle_add(self.cover_ready, gen, texture, art, color)
 
-    def cover_ready(self, gen, pix, art_path, color):
+    def cover_ready(self, gen, texture, art_path, color):
         if gen != self.cover_gen or self.shut_down:
             return False
         self.art_path = art_path
         if art_path:
             self.mp("Metadata")
-        self.now_playing.set_cover(pix)
-        self.set_tint(*color) if color else self.set_tint(None)
+        self.now_playing.set_cover(texture)
+        self.set_tint(color)
         return False
 
-    def set_tint(self, r, g=0, b=0):
-        if r is None:
-            css = ".tinted { background: none; }"
-        else:
-            grad = (
-                f"linear-gradient(160deg, rgba({r},{g},{b},.45), @window_bg_color 78%)"
-            )
-            css = (
-                f".tinted {{ background: {grad}; }}\n"
-                f".tinted.collapsed .sidebar-pane {{ background-image: {grad}; }}"
-            )
-        self.tint.load_from_string(css)
+    def set_tint(self, color):
+        """Tint the window background with `color` (r, g, b), or clear it."""
+        self.window_tint.set_color(color)
+        self.sidebar_tint.set_color(color)
 
     # ---------- MPRIS helpers ----------
     def mp(self, *props):

@@ -6,10 +6,10 @@ import hashlib
 import os
 
 import mutagen
-from gi.repository import GdkPixbuf, GLib
+from gi.repository import Gdk, GdkPixbuf, GLib
 from mutagen.flac import Picture
 
-from .config import CACHE_DIR, COVER_NAMES, IMAGE_EXT
+from .config import CACHE_DIR, COVER_NAMES, COVER_PX, IMAGE_EXT
 
 
 def ogg_cover(tags):
@@ -133,6 +133,23 @@ def load_thumb(path, size, cache):
         cache[fp] = square_thumb(pb, size) if pb else None
         return cache[fp]
     return None
+
+
+def cover_texture(pix):
+    """Constant-size square texture for the now-playing cover (safe off the main thread).
+
+    A fixed size means swapping covers never changes the widget's measured size, so
+    it costs a redraw instead of a window-wide relayout.
+    """
+    sq = square_thumb(pix, COVER_PX)
+    return Gdk.Texture.new_for_pixbuf(sq) if sq else None
+
+
+def blank_cover_texture():
+    """Transparent stand-in with the same size as a real cover."""
+    pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, COVER_PX, COVER_PX)
+    pb.fill(0)
+    return Gdk.Texture.new_for_pixbuf(pb)
 
 
 def dominant_color(pix):

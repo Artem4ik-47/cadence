@@ -1,6 +1,8 @@
 """The player pane: cover, title, seek bar and transport controls."""
 
-from gi.repository import Gdk, GLib, GObject, Gtk, Pango
+from gi.repository import GLib, GObject, Gtk, Pango
+
+from ..artwork import blank_cover_texture
 
 from .util import fmt
 
@@ -34,7 +36,10 @@ class NowPlaying(Gtk.Box):
         self.tick_src = None  # position timer; only runs while it's needed
         self.set_size_request(360, -1)
 
-        self.cover = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+        self.blank = blank_cover_texture()  # same size as a real cover
+        self.cover = Gtk.Picture(
+            content_fit=Gtk.ContentFit.COVER, can_shrink=True, paintable=self.blank
+        )
         self.cover.set_size_request(320, 320)
         self.cover_icon = Gtk.Image(
             icon_name="audio-x-generic-symbolic", pixel_size=96, opacity=0.35
@@ -128,13 +133,10 @@ class NowPlaying(Gtk.Box):
         self.t_cur.set_label("0:00")
         self.t_rem.set_label(fmt(t.length))
 
-    def set_cover(self, pixbuf):
-        """Show `pixbuf` as the cover, or the placeholder icon for None."""
-        if pixbuf:
-            self.cover.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
-        else:
-            self.cover.set_paintable(None)
-        self.cover_icon.set_visible(pixbuf is None)
+    def set_cover(self, texture):
+        """Show a cover texture (see artwork.cover_texture), or the placeholder for None."""
+        self.cover.set_paintable(texture or self.blank)
+        self.cover_icon.set_visible(texture is None)
 
     # ----- player signals -----
     def on_state_changed(self, *_):
