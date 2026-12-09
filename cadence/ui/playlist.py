@@ -4,11 +4,14 @@ import os
 import queue
 import threading
 
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from ..artwork import load_thumb
 from ..config import ART_PX
 from .track_row import TrackItem, TrackRow
+
+
+SCROLL_MS = 300  # duration of the follow-the-current-track scroll
 
 
 class Playlist(Gtk.Box):
@@ -21,6 +24,7 @@ class Playlist(Gtk.Box):
         self.items = []  # every TrackItem, in playlist order
         self.current = None  # item marked as now playing
         self.ctx_track = None  # track under the last right-click
+        self.scroll_anim = None  # running smooth-scroll animation, if any
         self.art_gen = 0  # bumped to invalidate queued thumbnail work
         self.art_queue = queue.LifoQueue()  # newest (= visible) rows are served first
         threading.Thread(target=self.art_worker, daemon=True).start()
@@ -86,6 +90,11 @@ class Playlist(Gtk.Box):
         self.scroller = Gtk.ScrolledWindow(
             vexpand=True, child=self.listview, hscrollbar_policy=Gtk.PolicyType.NEVER
         )
+        # A manual scroll cancels the automatic one instead of fighting it.
+        wheel = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
+        wheel.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        wheel.connect("scroll", lambda *_: self.stop_scroll() or False)
+        self.scroller.add_controller(wheel)
         for w in (self.folder_lbl, self.count_lbl, self.search_rev, self.scroller):
             self.append(w)
 
@@ -153,9 +162,45 @@ class Playlist(Gtk.Box):
             GLib.idle_add(self.scroll_to, pos)
 
     def scroll_to(self, pos):
-        if pos < self.filtered.get_n_items():
-            self.listview.scroll_to(pos, Gtk.ListScrollFlags.NONE, None)
+        """Bring filtered row `pos` into view, centred, with a smooth animation.
+
+        Rows are all the same height, so the target offset can be computed without
+        the row being realized. Long jumps (new folder, big filter changes) and an
+        unlaid-out list fall back to GTK's instant scroll.
+        """
+        n = self.filtered.get_n_items()
+        if pos >= n:
+            return False
+        adj = self.scroller.get_vadjustment()
+        page, upper, cur = adj.get_page_size(), adj.get_upper(), adj.get_value()
+        if self.get_mapped() and page > 0 and upper > page:
+            row_h = upper / n
+            target = min(max(pos * row_h - (page - row_h) / 2, 0), upper - page)
+            if abs(target - cur) <= 3 * page:
+                self.animate_scroll(adj, cur, target)
+                return False
+        self.stop_scroll()
+        self.listview.scroll_to(pos, Gtk.ListScrollFlags.NONE, None)
         return False
+
+    def animate_scroll(self, adj, start, end):
+        self.stop_scroll()
+        if abs(end - start) < 1:
+            return
+        self.scroll_anim = Adw.TimedAnimation.new(
+            self.scroller,
+            start,
+            end,
+            SCROLL_MS,
+            Adw.CallbackAnimationTarget.new(adj.set_value),
+        )
+        self.scroll_anim.set_easing(Adw.Easing.EASE_OUT_CUBIC)
+        self.scroll_anim.play()
+
+    def stop_scroll(self):
+        if self.scroll_anim is not None:
+            self.scroll_anim.pause()
+            self.scroll_anim = None
 
     def select_near(self, i):
         """Select track `i`, or the last one if the list got shorter."""
