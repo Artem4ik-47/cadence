@@ -346,7 +346,7 @@ class CadenceWindow(Adw.ApplicationWindow):
                 continue
             try:
                 pix = load_cover(path)
-                art = save_art(pix, path) if pix else None
+                art = save_art(pix) if pix else None
                 color = dominant_color(pix) if pix else None
                 texture = cover_texture(pix) if pix else None
             except Exception:

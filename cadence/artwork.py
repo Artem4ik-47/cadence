@@ -158,9 +158,21 @@ def dominant_color(pix):
     return px[0], px[1], px[2]
 
 
-def save_art(pix, path):
-    """Write cover to the cache so the shell can load it via mpris:artUrl."""
-    p = os.path.join(ART_CACHE_DIR, hashlib.md5(path.encode()).hexdigest() + ".png")
+def art_key(pix):
+    """Content hash of a pixbuf: same image, same key; any change, a new key."""
+    h = hashlib.md5(pix.get_pixels())
+    h.update(f"{pix.get_width()}x{pix.get_height()}:{pix.get_rowstride()}".encode())
+    return h.hexdigest()
+
+
+def save_art(pix):
+    """Write the cover to the cache so the shell can load it via mpris:artUrl.
+
+    The file is named after the image itself, not the track. Re-tagging a file
+    therefore gives a new file (and URL) instead of serving the old picture, and
+    tracks of one album share a single file.
+    """
+    p = os.path.join(ART_CACHE_DIR, art_key(pix) + ".png")
     try:
         os.makedirs(ART_CACHE_DIR, exist_ok=True)
         if not os.path.exists(p):
@@ -170,7 +182,9 @@ def save_art(pix, path):
                 pix = pix.scale_simple(
                     int(w * k), int(h * k), GdkPixbuf.InterpType.BILINEAR
                 )
-            pix.savev(p, "png", [], [])
+            tmp = p + ".tmp"  # write then rename, so a reader never sees half a file
+            pix.savev(tmp, "png", [], [])
+            os.replace(tmp, p)
         return p
     except (OSError, GLib.Error):
         return None
