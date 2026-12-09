@@ -40,6 +40,7 @@ AUDIO_EXT = {
 }
 COVER_NAMES = {"cover", "folder", "front", "album", "artwork"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
+ART_PX = 88  # thumbnail size in the playlist (shown at 44px, doubled for HiDPI)
 CONFIG = os.path.join(GLib.get_user_config_dir(), "cadence", "state.json")
 
 BASE_CSS = """
@@ -48,6 +49,7 @@ BASE_CSS = """
 .time { font-feature-settings: "tnum"; font-size: 0.85em; opacity: .7; }
 .track-title { font-size: 1.9em; font-weight: 800; }
 .now-icon { color: @accent_color; }
+.row-art { border-radius: 6px; background: alpha(currentColor, .08); }
 .seek trough { min-height: 6px; border-radius: 3px; }
 .seek highlight { border-radius: 3px; }
 /* Let the cover-tinted gradient behind the window show through the playlist. */
@@ -147,8 +149,8 @@ def ogg_cover(tags):
     return None
 
 
-def load_cover(path):
-    """Return a GdkPixbuf for embedded art, or folder art, or None."""
+def embedded_cover(path):
+    """Raw bytes of the art embedded in an audio file, or None."""
     data = None
     try:
         f = mutagen.File(path)
@@ -170,24 +172,78 @@ def load_cover(path):
                     data = bytes(f.tags["covr"][0])
     except Exception:
         pass
-    if data:
-        try:
-            loader = GdkPixbuf.PixbufLoader()
-            loader.write(data)
-            loader.close()
-            pb = loader.get_pixbuf()
-            if pb:
-                return pb
-        except GLib.Error:
-            pass
+    return data
+
+
+def decode_pixbuf(data):
+    try:
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(data)
+        loader.close()
+        return loader.get_pixbuf()
+    except GLib.Error:
+        return None
+
+
+def folder_cover_path(path):
     folder = os.path.dirname(path)
     try:
         for fn in os.listdir(folder):
             stem, ext = os.path.splitext(fn.lower())
             if stem in COVER_NAMES and ext in IMAGE_EXT:
-                return GdkPixbuf.Pixbuf.new_from_file(os.path.join(folder, fn))
-    except (OSError, GLib.Error):
+                return os.path.join(folder, fn)
+    except OSError:
         pass
+    return None
+
+
+def load_cover(path):
+    """Return a GdkPixbuf for embedded art, or folder art, or None."""
+    data = embedded_cover(path)
+    if data:
+        pb = decode_pixbuf(data)
+        if pb:
+            return pb
+    fp = folder_cover_path(path)
+    if fp:
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file(fp)
+        except GLib.Error:
+            pass
+    return None
+
+
+def square_thumb(pb, size):
+    w, h = pb.get_width(), pb.get_height()
+    s = min(w, h)
+    if s <= 0:
+        return None
+    sub = pb.new_subpixbuf((w - s) // 2, (h - s) // 2, s, s)
+    return sub.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR)
+
+
+def load_thumb(path, size, cache):
+    """Small square cover for the playlist. `cache` (owned by one worker thread)
+    makes an album's shared art get decoded once instead of once per track."""
+    data = embedded_cover(path)
+    if data:
+        key = hashlib.md5(data).hexdigest()
+        if key in cache:
+            return cache[key]
+        pb = decode_pixbuf(data)
+        if pb:
+            cache[key] = square_thumb(pb, size)
+            return cache[key]
+    fp = folder_cover_path(path)
+    if fp:
+        if fp in cache:
+            return cache[fp]
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file(fp)
+        except GLib.Error:
+            pb = None
+        cache[fp] = square_thumb(pb, size) if pb else None
+        return cache[fp]
     return None
 
 
@@ -400,6 +456,8 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.shut_down = False
         self.skip_pending = False
         self.volume = 1.0
+        self.art_gen = 0
+        self.ctx_track = None
 
         Gst.init(None)
         self.pb = Gst.ElementFactory.make("playbin3", "player")
@@ -563,15 +621,40 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.search.connect(
             "search-changed", lambda *_: self.listbox.invalidate_filter()
         )
+        self.search.connect("stop-search", lambda *_: self.close_search())
+        # Hidden until Ctrl+F; Esc hides it again.
+        self.search_rev = Gtk.Revealer(
+            child=self.search,
+            reveal_child=False,
+            transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
+        )
         self.listbox = Gtk.ListBox()
         self.listbox.add_css_class("navigation-sidebar")
         self.listbox.set_filter_func(self.filter_row)
         self.listbox.connect("row-activated", self.on_row_activated)
+
+        # Right-click menu
+        menu = Gio.Menu()
+        sec = Gio.Menu()
+        sec.append("Move to Trash", "win.ctx-trash")
+        menu.append_section(None, sec)
+        sec = Gio.Menu()
+        sec.append("Delete Permanently…", "win.ctx-delete")
+        menu.append_section(None, sec)
+        self.ctx_popover = Gtk.PopoverMenu.new_from_model(menu)
+        self.ctx_popover.set_parent(self.listbox)
+        self.ctx_popover.set_has_arrow(False)
+        self.ctx_popover.set_halign(Gtk.Align.START)
+        self.listbox.connect("destroy", lambda *_: self.ctx_popover.unparent())
+        click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self.on_row_right_click)
+        self.listbox.add_controller(click)
         self.scroller = Gtk.ScrolledWindow(
             vexpand=True, child=self.listbox, hscrollbar_policy=Gtk.PolicyType.NEVER
         )
         side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        for w in (self.folder_lbl, self.count_lbl, self.search, self.scroller):
+        for w in (self.folder_lbl, self.count_lbl, self.search_rev, self.scroller):
             side.append(w)
 
         split = Adw.OverlaySplitView(
@@ -614,7 +697,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         act("next", self.go_next, ["<Alt>Right"])
         act("prev", self.go_prev, ["<Alt>Left"])
         act("open", self.choose_folder, ["<Primary>o"])
-        act("find", lambda: self.search.grab_focus(), ["<Primary>f"])
+        act("find", self.open_search, ["<Primary>f"])
+        act("ctx-trash", lambda: self.trash_track(self.ctx_track), [])
+        act("ctx-delete", lambda: self.delete_track(self.ctx_track), [])
         act("hide", self.hide_window, ["<Primary>w"])
         act("quit", self.quit_app, ["<Primary>q"])
 
@@ -634,6 +719,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         ):
             return False
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if keyval == Gdk.KEY_Escape:
+            self.deselect_all()
+            return True
         if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
             self.delete_selected() if shift else self.trash_selected()
             return True
@@ -641,6 +729,39 @@ class CadenceWindow(Adw.ApplicationWindow):
             self.sidebar_toggle.set_active(not self.sidebar_toggle.get_active())
             return True
         return False
+
+    def open_search(self):
+        self.search_rev.set_reveal_child(True)
+        self.search.grab_focus()
+
+    def close_search(self):
+        """Hide the filter box, clear its filter and drop keyboard focus."""
+        self.search_rev.set_reveal_child(False)
+        self.search.set_text("")
+        self.listbox.invalidate_filter()
+        self.set_focus(None)
+
+    def deselect_all(self):
+        """Esc: hide the filter box, remove the focus ring and any stray row selection."""
+        if self.search_rev.get_reveal_child():
+            self.close_search()
+        self.set_focus(None)
+        # The highlighted row always means "now playing"; drop any other selection.
+        if self.index is not None and 0 <= self.index < len(self.rows):
+            self.listbox.select_row(self.rows[self.index])
+        else:
+            self.listbox.unselect_all()
+
+    def on_row_right_click(self, gesture, _n, x, y):
+        row = self.listbox.get_row_at_y(int(y))
+        if row is None:
+            return
+        self.ctx_track = row._track
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        self.ctx_popover.set_pointing_to(rect)
+        self.ctx_popover.popup()
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
 
     def hide_window(self):
         """Ctrl+W: hide the window but keep the app (and playback) running.
@@ -685,6 +806,7 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.index, self.pending, self.history, self.started = None, None, [], False
         self.skip_pending = False
         self.playing = False
+        self.art_gen += 1  # cancels any artwork loader still running for the old folder
         self.pb.set_state(Gst.State.NULL)
         while (row := self.listbox.get_row_at_index(0)) is not None:
             self.listbox.remove(row)
@@ -697,6 +819,7 @@ class CadenceWindow(Adw.ApplicationWindow):
             row = self.make_row(i, t)
             self.rows.append(row)
             self.listbox.append(row)
+        self.load_row_art(list(zip(self.rows, [t.path for t in tracks])))
         self.folder_lbl.set_label(os.path.basename(folder.rstrip("/")) or folder)
         self.count_lbl.set_label(f"{len(tracks)} tracks")
         self.stack.set_visible_child_name("player")
@@ -728,6 +851,23 @@ class CadenceWindow(Adw.ApplicationWindow):
         stack.add_named(num, "num")
         stack.add_named(icon, "icon")
         row.add_prefix(stack)
+        art = Gtk.Stack(
+            width_request=44,
+            height_request=44,
+            valign=Gtk.Align.CENTER,
+            margin_top=6,
+            margin_bottom=6,
+            overflow=Gtk.Overflow.HIDDEN,
+        )
+        art.add_css_class("row-art")
+        art.add_named(
+            Gtk.Image(icon_name="audio-x-generic-symbolic", opacity=0.4), "none"
+        )
+        pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+        art.add_named(pic, "pic")
+        row.add_prefix(art)
+        row._art = art
+        row._pic = pic
         dur = Gtk.Label(label=fmt(t.length) if t.length else "", opacity=0.5)
         dur.add_css_class("time")
         row.add_suffix(dur)
@@ -735,6 +875,30 @@ class CadenceWindow(Adw.ApplicationWindow):
         row._num = num
         row._track = t
         return row
+
+    def load_row_art(self, items):
+        """Load a thumbnail for every playlist row in the background."""
+        gen = self.art_gen
+
+        def work():
+            cache = {}
+            for row, path in items:
+                if gen != self.art_gen or self.shut_down:
+                    return
+                try:
+                    pix = load_thumb(path, ART_PX, cache)
+                except Exception:
+                    pix = None
+                if pix:
+                    GLib.idle_add(self.set_row_art, row, pix, gen)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def set_row_art(self, row, pix, gen):
+        if gen == self.art_gen:
+            row._pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+            row._art.set_visible_child_name("pic")
+        return False
 
     def filter_row(self, row):
         q = self.search.get_text().lower().strip()
@@ -881,7 +1045,9 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     def trash_selected(self):
         """Del: move to Trash right away (it can be restored from there)."""
-        t = self.selected_track()
+        self.trash_track(self.selected_track())
+
+    def trash_track(self, t):
         if t is None:
             return
         try:
@@ -894,7 +1060,9 @@ class CadenceWindow(Adw.ApplicationWindow):
 
     def delete_selected(self):
         """Shift+Del: delete from disk for good, after asking."""
-        t = self.selected_track()
+        self.delete_track(self.selected_track())
+
+    def delete_track(self, t):
         if t is None:
             return
         dlg = Adw.AlertDialog(
