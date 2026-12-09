@@ -1,6 +1,7 @@
 """Main window: composes the panes and wires them to the player."""
 
 import os
+import queue
 import shutil
 import threading
 from pathlib import Path
@@ -32,6 +33,9 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.shut_down = False
         self.scan_gen = 0
         self.saved = {}
+        self.cover_gen = 0  # bumped per track change; late cover results are dropped
+        self.cover_queue = queue.LifoQueue()  # newest request is served first
+        threading.Thread(target=self.cover_worker, daemon=True).start()
 
         self.tint = Gtk.CssProvider()
         base = Gtk.CssProvider()
@@ -291,6 +295,7 @@ class CadenceWindow(Adw.ApplicationWindow):
 
         p.remove(i)  # may start the next track, which calls show_track via the signal
         if not p.tracks:
+            self.cover_gen += 1  # drop any cover still loading
             self.art_path = None
             self.set_title("Cadence")
             self.set_tint(None)
@@ -317,16 +322,38 @@ class CadenceWindow(Adw.ApplicationWindow):
         self.set_title(f"{t.title} · Cadence")
         self.player.duration = t.length
         self.playlist.show_current(i)
-        pix = load_cover(t.path)
-        self.art_path = save_art(pix, t.path) if pix else None
+        # Decoding art (and writing the MPRIS copy) can be slow on big files or slow
+        # disks, so it happens on a worker. The previous cover stays up until the new
+        # one is ready; MPRIS gets the track now and the art URL once it exists.
+        self.cover_gen += 1
+        self.art_path = None
         self.mp(
             "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek"
         )
+        self.cover_queue.put((self.cover_gen, t.path))
+
+    def cover_worker(self):
+        while True:
+            gen, path = self.cover_queue.get()
+            if gen != self.cover_gen or self.shut_down:  # superseded or quitting
+                continue
+            try:
+                pix = load_cover(path)
+                art = save_art(pix, path) if pix else None
+                color = dominant_color(pix) if pix else None
+            except Exception:
+                pix = art = color = None
+            GLib.idle_add(self.cover_ready, gen, pix, art, color)
+
+    def cover_ready(self, gen, pix, art_path, color):
+        if gen != self.cover_gen or self.shut_down:
+            return False
+        self.art_path = art_path
+        if art_path:
+            self.mp("Metadata")
         self.now_playing.set_cover(pix)
-        if pix:
-            self.set_tint(*dominant_color(pix))
-        else:
-            self.set_tint(None)
+        self.set_tint(*color) if color else self.set_tint(None)
+        return False
 
     def set_tint(self, r, g=0, b=0):
         if r is None:
